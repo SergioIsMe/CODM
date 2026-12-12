@@ -10,6 +10,10 @@ on:
         description: 'Send Telegram test only (no store requests)'
         type: boolean
         default: false
+      notifications_enabled:
+        description: 'Send result to Telegram'
+        type: boolean
+        default: true
 permissions:
   contents: read
 concurrency:
@@ -30,9 +34,10 @@ jobs:
         run: bun test
   claim:
     needs: test
-    if: ${{ vars.CODM_AUTOMATION_ALLOWED == 'true' && github.event_name != 'push' && !inputs.telegram_test }}
+    if: ${{ vars.CODM_AUTOMATION_ALLOWED == 'true' && github.event_name != 'push' && !inputs.telegram_test && (github.event_name != 'schedule' || vars.AUTO_COLLECT_CONTROLLER != 'true') }}
     outputs:
       reward_status: ${{ steps.reward.outputs.status }}
+      reward_name: ${{ steps.reward.outputs.reward_name }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -61,7 +66,7 @@ jobs:
           rc=0
           bun run index.ts "$CODM_USERNAME" --country "$CODM_COUNTRY" --region "$CODM_REGION" --json >"$result" 2>/dev/null || rc=$?
           python3 - "$result" "$rc" <<'PY'
-          import json, sys, os
+          import json, sys, os, unicodedata
           rc = int(sys.argv[2])
           try:
               with open(sys.argv[1]) as f:
@@ -81,8 +86,19 @@ jobs:
           except Exception:
               print('::error::Store request failed or result is unconfirmed. Disable the workflow and review manually.')
               sys.exit(1)
+          reward_name = ''
+          if status == 'claimed':
+              reward_name = claims[0].get('name', '')
+              if not isinstance(reward_name, str):
+                  reward_name = ''
+              reward_name = ''.join(c for c in reward_name if not unicodedata.category(c).startswith('C'))
+              reward_name = ' '.join(reward_name.split())[:100]
+              # Only known generic reward labels enter public workflow outputs.
+              label = reward_name.casefold()
+              reward_name = next((r + ' Secret Cache' for r in ['Epic', 'Legendary', 'Mythic'] if r.casefold() in label and 'cache' in label), 'Daily Gift')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               f.write('status=' + status + '\n')
+              f.write('reward_name=' + reward_name + '\n')
           print(message)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
               f.write('## Daily reward status\n\n' + message + '\n')
@@ -91,7 +107,7 @@ jobs:
   notify:
     name: Telegram notification
     needs: [test, claim]
-    if: ${{ always() && !cancelled() && github.event_name != 'push' && (inputs.telegram_test || vars.CODM_AUTOMATION_ALLOWED == 'true') }}
+    if: ${{ always() && !cancelled() && github.event_name != 'push' && (inputs.telegram_test || (vars.CODM_AUTOMATION_ALLOWED == 'true' && (github.event_name != 'schedule' || vars.AUTO_COLLECT_CONTROLLER != 'true') && (github.event_name != 'workflow_dispatch' || inputs.notifications_enabled))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -103,6 +119,7 @@ jobs:
           TEST_RESULT: ${{ needs.test.result }}
           CLAIM_RESULT: ${{ needs.claim.result }}
           REWARD_STATUS: ${{ needs.claim.outputs.reward_status }}
+          REWARD_NAME: ${{ needs.claim.outputs.reward_name }}
         shell: bash
         run: |
           python3 - <<'PY'
@@ -130,6 +147,10 @@ jobs:
                   'already': 'ℹ️ Награда уже получена.',
                   'unavailable': 'ℹ️ Доступная ежедневная награда не найдена.',
               }.get(os.environ.get('REWARD_STATUS'), '⚠️ Результат не подтверждён.')
+          if not test_only and os.environ.get('CLAIM_RESULT') == 'success' and os.environ.get('REWARD_STATUS') == 'claimed':
+              reward = os.environ.get('REWARD_NAME', 'Daily Gift')
+              icon = {'Epic Secret Cache':'🟣', 'Legendary Secret Cache':'🟠', 'Mythic Secret Cache':'🔴'}.get(reward, '🎁')
+              status = icon + ' Магазин подтвердил: ' + reward + '\nКоличество: 1. Проверь игровую почту.'
           stamp = datetime.now(ZoneInfo('Europe/Kyiv')).strftime('%d.%m.%Y %H:%M')
           link = 'https://github.com/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID']
           payload = json.dumps({'chat_id': chat, 'text': 'CODM AUTO GIFT\n\n' + status + '\n\n' + stamp + ' (Киев)\n' + link, 'link_preview_options': {'is_disabled': True}}, ensure_ascii=False).encode()
