@@ -6,13 +6,17 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   claim:
+    if: ${{ vars.CODM_AUTOMATION_ALLOWED == 'true' }}
+    timeout-minutes: 5
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -58,18 +62,3 @@ jobs:
           # Fail the step if exit code is 3 (server error)
           if ($rc -eq 3) { exit 1 }
 
-      - name: Commit output
-        shell: pwsh
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add output
-
-          git diff --cached --quiet
-          if ($LASTEXITCODE -ne 0) {
-            $date = Get-Date -Format 'yyyy-MM-dd'
-            git commit -m "chore(codm): claim results $date"
-            git push
-          } else {
-            Write-Host "No changes to commit."
-          }
