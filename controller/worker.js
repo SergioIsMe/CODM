@@ -42,8 +42,8 @@ export function menu(s, page="main") {
     reply_markup:kb(...[0,2,4].map(i=>times.slice(i,i+2).map(t=>btn((t===s.collect_time?"✓ ":"")+t,"time:"+t))),back)
   };
   return {
-    text:"🎮 AUTO-COLLECT v2.0\n\nCOD Mobile Global\nАвтосбор: "+(s.enabled?"🟢 включён":"🔴 выключен")+"\nУведомления: "+(s.notifications?"включены":"выключены")+"\nВремя: "+s.collect_time+" (Киев)\nПоследняя отправка задачи: "+(s.last_day||"—")+"\nСтатус отправки: "+({not_started:"ещё не запускался",pending:"запускается",dispatched:"задача передана в GitHub",rejected:"GitHub отклонил запрос",unconfirmed:"не подтверждён"}[s.dispatch_status]??"неизвестно"),
-    reply_markup:kb([btn(s.enabled?"⏸ Выключить":"▶️ Включить",s.enabled?"enable:0":"enable:1"),btn("🔔 Уведомления","notify")],[btn("🕒 Настройки времени","time")],[btn("🔄 Обновить","main"),{text:"📊 GitHub",url:"https://github.com/"+REPO+"/actions"}])
+    text:"🎮 AUTO-COLLECT v2.0\n\nCOD Mobile Global\nАвтосбор: "+(s.enabled?"🟢 включён":"🔴 выключен")+"\nУведомления: "+(s.notifications?"включены":"выключены")+"\nВремя: "+s.collect_time+" (Киев)\nПоследняя отправка задачи: "+(s.last_day||"—")+"\nСтатус отправки: "+({not_started:"ещё не запускался",pending:"запускается",dispatched:"запуск подтверждён",rejected:"запуск отклонён",unconfirmed:"не подтверждён"}[s.dispatch_status]??"неизвестно"),
+    reply_markup:kb([btn(s.enabled?"⏸ Выключить":"▶️ Включить",s.enabled?"enable:0":"enable:1"),btn("🔔 Уведомления","notify")],[btn("🕒 Настройки времени","time")],[btn("🔄 Обновить","main")])
   };
 }
 export function owner(env, from, chat) {
@@ -90,7 +90,7 @@ async function dispatch(env) {
     else status="rejected";
   } catch { /* ambiguity: no automatic retry */ }
   await env.DB.prepare("UPDATE settings SET dispatch_status=? WHERE id=1 AND last_day=?").bind(status,day).run();
-  if(status!=="dispatched"&&s.notifications) await telegram(env,"sendMessage",{chat_id:env.OWNER_ID,text:"⚠️ Не удалось подтвердить запуск GitHub. Повторного запроса сегодня не будет; проверь Actions."});
+  if(status!=="dispatched"&&s.notifications) await telegram(env,"sendMessage",{chat_id:env.OWNER_ID,text:"⚠️ Не удалось подтвердить запуск автосбора. Повторного запроса сегодня не будет."});
 }
 export default {
   async fetch(request,env) {
