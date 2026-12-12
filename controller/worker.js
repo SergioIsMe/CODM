@@ -1,0 +1,100 @@
+// Auto-Collect Telegram controller. Deploy separately as a Cloudflare Worker.
+const REPO = "SergioIsMe/CODM";
+const TZ = "Europe/Kyiv";
+const times = ["03:15","06:00","08:30","12:00","18:00","23:00"];
+const kb = (...rows) => ({inline_keyboard: rows});
+const btn = (text, callback_data) => ({text, callback_data});
+const back = [btn("« Назад", "main")];
+const validTime = value => /^(0[3-9]|1[0-9]|2[0-3]):[0-5][0-9]$/.test(value);
+function localClock(date = new Date()) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", {
+    timeZone: TZ, year:"numeric", month:"2-digit", day:"2-digit",
+    hour:"2-digit", minute:"2-digit", hourCycle:"h23"
+  }).formatToParts(date).map(p => [p.type,p.value]));
+  return {day: parts.year+"-"+parts.month+"-"+parts.day, time: parts.hour+":"+parts.minute};
+}
+async function state(env) {
+  await env.DB.prepare("INSERT OR IGNORE INTO settings(id) VALUES (1)").run();
+  return env.DB.prepare("SELECT * FROM settings WHERE id=1").first();
+}
+async function telegram(env, method, data) {
+  const res = await fetch("https://api.telegram.org/bot"+env.TELEGRAM_BOT_TOKEN+"/"+method,{
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body:JSON.stringify(data), redirect:"error", signal:AbortSignal.timeout(15000)
+  });
+  const out = await res.json();
+  if (!res.ok || !out.ok) {
+    if (method === "editMessageText" && out.description?.includes("message is not modified")) return;
+    throw new Error("Telegram request failed");
+  }
+  return out.result;
+}
+function menu(s, page="main") {
+  if(page==="notify") return {
+    text:"🔔 Уведомления\n\n"+(s.notifications?"Включены: результаты и ошибки.":"Выключены: обычные результаты не отправляются."),
+    reply_markup:kb([btn(s.notifications?"🔕 Выключить":"🔔 Включить", s.notifications?"notify:0":"notify:1")],back)
+  };
+  if(page==="time") return {
+    text:"🕒 Время сбора: "+s.collect_time+" (Киев)\n\nВыбери время или отправь ЧЧ:ММ (03:00–23:59). Новый запуск не выполняется повторно в тот же день.",
+    reply_markup:kb(...[0,2,4].map(i=>times.slice(i,i+2).map(t=>btn((t===s.collect_time?"✓ ":"")+t,"time:"+t))),back)
+  };
+  return {
+    text:"🎮 AUTO-COLLECT v2.0\n\nCOD Mobile Global\nАвтосбор: "+(s.enabled?"🟢 включён":"🔴 выключен")+"\nУведомления: "+(s.notifications?"включены":"выключены")+"\nВремя: "+s.collect_time+" (Киев)\nПоследняя отправка задачи: "+(s.last_day||"—")+"\nСтатус отправки: "+s.dispatch_status,
+    reply_markup:kb([btn(s.enabled?"⏸ Выключить":"▶️ Включить",s.enabled?"enable:0":"enable:1"),btn("🔔 Уведомления","notify")],[btn("🕒 Настройки времени","time")],[btn("🔄 Обновить","main"),{text:"📊 GitHub",url:"https://github.com/"+REPO+"/actions"}])
+  };
+}
+function owner(env, from, chat) {
+  return !!from && chat?.type==="private" && String(from.id)===String(env.OWNER_ID) && String(chat.id)===String(env.OWNER_ID);
+}
+async function handle(env, update) {
+  const q=update.callback_query, m=q?.message??update.message;
+  if(!owner(env,q?.from??m?.from,m?.chat)) return;
+  let page="main";
+  await state(env);
+  if(q) {
+    const d=q.data??"";
+    if(d==="notify"||d==="time") page=d;
+    else if(d==="enable:0"||d==="enable:1") await env.DB.prepare("UPDATE settings SET enabled=? WHERE id=1").bind(d.endsWith("1")?1:0).run();
+    else if(d==="notify:0"||d==="notify:1") {
+      await env.DB.prepare("UPDATE settings SET notifications=? WHERE id=1").bind(d.endsWith("1")?1:0).run(); page="notify";
+    } else if(d.startsWith("time:")&&validTime(d.slice(5))) {
+      await env.DB.prepare("UPDATE settings SET collect_time=? WHERE id=1").bind(d.slice(5)).run(); page="time";
+    }
+    await telegram(env,"answerCallbackQuery",{callback_query_id:q.id});
+  } else if(validTime((m.text??"").trim())) {
+    await env.DB.prepare("UPDATE settings SET collect_time=? WHERE id=1").bind(m.text.trim()).run();
+    page="time";
+  } else if(!/^\/(start|settings|status|help)(?:@\w+)?(?:\s|$)/.test(m.text??"")) return;
+  const view=menu(await state(env),page);
+  if(q) await telegram(env,"editMessageText",{chat_id:m.chat.id,message_id:m.message_id,...view});
+  else await telegram(env,"sendMessage",{chat_id:m.chat.id,...view});
+}
+async function dispatch(env) {
+  const {day,time}=localClock(), s=await state(env);
+  if(!s.enabled || time<s.collect_time || s.last_day===day) return;
+  // Atomic reservation: never retry an ambiguous dispatch automatically.
+  const reservation=await env.DB.prepare("UPDATE settings SET last_day=?,dispatch_status='pending' WHERE id=1 AND enabled=1 AND collect_time<=? AND (last_day IS NULL OR last_day<>?)").bind(day,time,day).run();
+  if(reservation.meta.changes!==1) return;
+  let status="unconfirmed";
+  try {
+    const res=await fetch("https://api.github.com/repos/"+REPO+"/actions/workflows/claim.yml/dispatches",{
+      method:"POST",headers:{"Authorization":"Bearer "+env.GITHUB_TOKEN,"Accept":"application/vnd.github+json","User-Agent":"Auto-Collect-Controller","Content-Type":"application/json"},
+      body:JSON.stringify({ref:"master",inputs:{telegram_test:"false",notifications_enabled:String(!!s.notifications)}}),
+      redirect:"error",signal:AbortSignal.timeout(15000)
+    });
+    if(res.ok) status="dispatched";
+    else status="rejected";
+  } catch { /* ambiguity: no automatic retry */ }
+  await env.DB.prepare("UPDATE settings SET dispatch_status=? WHERE id=1 AND last_day=?").bind(status,day).run();
+  if(status!=="dispatched"&&s.notifications) await telegram(env,"sendMessage",{chat_id:env.OWNER_ID,text:"⚠️ Не удалось подтвердить запуск GitHub. Повторного запроса сегодня не будет; проверь Actions."});
+}
+export default {
+  async fetch(request,env) {
+    const url=new URL(request.url);
+    if(request.method!=="POST"||url.pathname!=="/telegram") return new Response("Not found",{status:404});
+    if(!env.WEBHOOK_SECRET||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET) return new Response("Forbidden",{status:403});
+    try { await handle(env,await request.json()); return new Response("OK"); }
+    catch { return new Response("Temporary error",{status:500}); }
+  },
+  async scheduled(event,env,ctx) {ctx.waitUntil(dispatch(env));}
+};
