@@ -14,7 +14,10 @@ export function localClock(date = new Date()) {
   return {day: parts.year+"-"+parts.month+"-"+parts.day, time: parts.hour+":"+parts.minute};
 }
 async function state(env) {
-  await env.DB.prepare("INSERT OR IGNORE INTO settings(id) VALUES (1)").run();
+  await env.DB.batch([
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS settings (\n  id INTEGER PRIMARY KEY CHECK (id=1),\n  enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0,1)),\n  notifications INTEGER NOT NULL DEFAULT 1 CHECK (notifications IN (0,1)),\n  collect_time TEXT NOT NULL DEFAULT '08:30',\n  last_day TEXT,\n  dispatch_status TEXT NOT NULL DEFAULT 'not_started'\n)"),
+    env.DB.prepare("INSERT OR IGNORE INTO settings(id) VALUES (1)")
+  ]);
   return env.DB.prepare("SELECT * FROM settings WHERE id=1").first();
 }
 async function telegram(env, method, data) {
@@ -70,6 +73,7 @@ async function handle(env, update) {
   else await telegram(env,"sendMessage",{chat_id:m.chat.id,...view});
 }
 async function dispatch(env) {
+  if (!env.GITHUB_TOKEN || !env.OWNER_ID || !env.TELEGRAM_BOT_TOKEN || !env.WEBHOOK_SECRET) return;
   const {day,time}=localClock(), s=await state(env);
   if(!s.enabled || time<s.collect_time || s.last_day===day) return;
   // Atomic reservation: never retry an ambiguous dispatch automatically.
