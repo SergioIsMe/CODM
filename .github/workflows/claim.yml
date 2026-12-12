@@ -5,6 +5,11 @@ on:
   schedule:
     - cron: "30 6 * * *"
   workflow_dispatch:
+    inputs:
+      telegram_test:
+        description: 'Send Telegram test only (no store requests)'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -25,7 +30,9 @@ jobs:
         run: bun test
   claim:
     needs: test
-    if: ${{ vars.CODM_AUTOMATION_ALLOWED == 'true' && github.event_name != 'push' }}
+    if: ${{ vars.CODM_AUTOMATION_ALLOWED == 'true' && github.event_name != 'push' && !inputs.telegram_test }}
+    outputs:
+      reward_status: ${{ steps.reward.outputs.status }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -36,6 +43,7 @@ jobs:
         with:
           bun-version: '1.3.5'
       - name: Claim authorized daily reward
+        id: reward
         shell: bash
         env:
           CODM_AUTOMATION_ALLOWED: ${{ vars.CODM_AUTOMATION_ALLOWED }}
@@ -60,17 +68,81 @@ jobs:
                   data = json.load(f)
               claims = data.get('claims', [])
               if rc == 0 and len(claims) == 1 and claims[0].get('ok') is True and claims[0].get('result_code') == 0:
+                  status = 'claimed'
                   message = 'Store reports one reward claimed. Delivery must be verified separately.'
               elif rc == 0 and len(claims) == 1 and claims[0].get('result_code') == 1201:
+                  status = 'already'
                   message = 'Reward already claimed.'
               elif rc == 2 and data.get('step') == 'select':
+                  status = 'unavailable'
                   message = 'No eligible daily reward found.'
               else:
                   raise ValueError('Unconfirmed result')
           except Exception:
               print('::error::Store request failed or result is unconfirmed. Disable the workflow and review manually.')
               sys.exit(1)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              f.write('status=' + status + '\n')
           print(message)
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
               f.write('## Daily reward status\n\n' + message + '\n')
+          PY
+
+  notify:
+    name: Telegram notification
+    needs: [test, claim]
+    if: ${{ always() && !cancelled() && github.event_name != 'push' && (inputs.telegram_test || vars.CODM_AUTOMATION_ALLOWED == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Send private notification
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TEST_ONLY: ${{ inputs.telegram_test }}
+          TEST_RESULT: ${{ needs.test.result }}
+          CLAIM_RESULT: ${{ needs.claim.result }}
+          REWARD_STATUS: ${{ needs.claim.outputs.reward_status }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, re, sys, urllib.request
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          token = os.environ.get('TELEGRAM_BOT_TOKEN', '')
+          chat = os.environ.get('TELEGRAM_CHAT_ID', '')
+          test_only = os.environ.get('TEST_ONLY', '').lower() == 'true'
+          if not token or not chat:
+              print('::warning::Telegram credentials are not configured.')
+              sys.exit(1 if test_only else 0)
+          if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token) or not re.fullmatch(r'[1-9][0-9]*', chat):
+              print('::error::Invalid Telegram token or private chat ID format.')
+              sys.exit(1)
+          if os.environ.get('TEST_RESULT') != 'success':
+              status = '❌ Технические тесты не пройдены. Получение награды не подтверждено.'
+          elif test_only:
+              status = '✅ Тест Telegram успешен. Запросов к магазину не было.'
+          elif os.environ.get('CLAIM_RESULT') != 'success':
+              status = '❌ Сбор не подтверждён. Проверь GitHub Actions; при необходимости останови автосбор.'
+          else:
+              status = {
+                  'claimed': '🎁 Магазин подтвердил получение одной награды. Проверь игровую почту.',
+                  'already': 'ℹ️ Награда уже получена.',
+                  'unavailable': 'ℹ️ Доступная ежедневная награда не найдена.',
+              }.get(os.environ.get('REWARD_STATUS'), '⚠️ Результат не подтверждён.')
+          stamp = datetime.now(ZoneInfo('Europe/Kyiv')).strftime('%d.%m.%Y %H:%M')
+          link = 'https://github.com/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID']
+          payload = json.dumps({'chat_id': chat, 'text': 'CODM AUTO GIFT\n\n' + status + '\n\n' + stamp + ' (Киев)\n' + link, 'link_preview_options': {'is_disabled': True}}, ensure_ascii=False).encode()
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          try:
+              req = urllib.request.Request('https://api.telegram.org/bot' + token + '/sendMessage', data=payload, headers={'Content-Type': 'application/json'}, method='POST')
+              with urllib.request.build_opener(NoRedirect()).open(req, timeout=20) as response:
+                  if json.load(response).get('ok') is not True:
+                      raise ValueError()
+          except Exception:
+              print('::error::Telegram delivery failed. Check token, private chat ID and press Start in your bot.')
+              sys.exit(1)
+          print('Telegram accepted the notification.')
           PY
