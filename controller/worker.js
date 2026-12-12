@@ -51,9 +51,11 @@ export function owner(env, from, chat) {
 }
 async function handle(env, update) {
   const q=update.callback_query, m=q?.message??update.message;
-  if(!owner(env,q?.from??m?.from,m?.chat)) return;
+  if(!owner(env,q?.from??m?.from,m?.chat)) { console.log("AC: owner check rejected"); return; }
+  console.log("AC: owner check passed");
   let page="main";
-  await state(env);
+  try { await state(env); } catch { console.error("AC: D1 initialization failed"); throw new Error("D1 initialization failed"); }
+  console.log("AC: D1 initialization passed");
   if(q) {
     const d=q.data??"";
     if(d==="notify"||d==="time") page=d;
@@ -70,7 +72,7 @@ async function handle(env, update) {
   } else if(!/^\/(start|settings|status|help)(?:@\w+)?(?:\s|$)/.test(m.text??"")) return;
   const view=menu(await state(env),page);
   if(q) await telegram(env,"editMessageText",{chat_id:m.chat.id,message_id:m.message_id,...view});
-  else await telegram(env,"sendMessage",{chat_id:m.chat.id,...view});
+  else { try { await telegram(env,"sendMessage",{chat_id:m.chat.id,...view}); console.log("AC: Telegram send passed"); } catch { console.error("AC: Telegram send failed"); throw new Error("Telegram send failed"); } }
 }
 async function dispatch(env) {
   if (!env.GITHUB_TOKEN || !env.OWNER_ID || !env.TELEGRAM_BOT_TOKEN || !env.WEBHOOK_SECRET) return;
@@ -97,7 +99,8 @@ export default {
     const url=new URL(request.url);
     if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.1)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
     if(request.method!=="POST"||url.pathname!=="/telegram") return new Response("Not found",{status:404});
-    if(!env.WEBHOOK_SECRET||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET) return new Response("Forbidden",{status:403,headers:{"X-Auto-Collect":"v2.1"}});
+    if(!env.WEBHOOK_SECRET||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET) { console.log("AC: webhook authentication rejected"); return new Response("Forbidden",{status:403,headers:{"X-Auto-Collect":"v2.1"}}); }
+    console.log("AC: webhook authentication passed");
     try { await handle(env,await request.json()); return new Response("OK"); }
     catch { console.error("Auto-Collect: command processing failed"); return new Response("Temporary error",{status:500,headers:{"X-Auto-Collect":"v2.1"}}); }
   },
