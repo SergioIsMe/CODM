@@ -12,19 +12,19 @@ Auto-Collect is an unofficial, personal project for managing eligible free gamin
 
 The configured gaming Player ID, account country and store region are used to identify the owner's gaming account and request eligible rewards when the store integration is enabled. Store responses may contain account details, reward availability and transaction identifiers, which the workflow processes temporarily. The configured Telegram Chat ID and bot API token are used to send notifications. Notification content includes a generic result, timestamp and a link to the GitHub Actions run.
 
-The current workflow does not retrieve incoming Telegram messages or maintain a chat-message archive. It does not request gaming passwords, payment card details or payment credentials.
+The original notification workflow does not retrieve incoming Telegram messages. If the optional Telegram control panel is deployed, Telegram sends message and button-press updates to the controller; it checks the sender against the configured owner and processes supported commands, settings and time values. Other updates are ignored. The project does not intentionally retain message text or maintain a chat-message archive. It does not request gaming passwords, payment card details or payment credentials.
 
 ## 3. Purpose and sharing
 
-The workflow uses these data to perform configured tasks, report results and diagnose failures. GitHub Actions executes the workflow; the game store operator processes reward requests; Telegram processes delivery of bot messages. These services have their own privacy policies and retention practices. The project does not intentionally sell data or use them for advertising.
+The workflow uses these data to perform configured tasks, report results and diagnose failures. GitHub Actions executes the workflow; the game store operator processes reward requests; Telegram processes delivery of bot messages. If enabled, Cloudflare Workers and D1 provide the optional Telegram controller, which stores the selected schedule, notification preference, on/off state, last dispatch date and status. These services have their own privacy policies and retention practices. The project does not intentionally sell data or use them for advertising.
 
 ## 4. Storage and security
 
-Account configuration and bot credentials are stored using GitHub Actions Secrets. The workflow temporarily stores store responses during execution, removes the temporary file on normal cleanup, and does not intentionally publish raw responses. Generic execution logs and summaries may be visible in the public GitHub repository and retained according to GitHub's settings. Historical upstream repository content is not affected by these safeguards. Telegram messages remain subject to Telegram's storage and deletion controls. No separate user database is operated by the current workflow.
+Account configuration and bot credentials are stored using GitHub Actions Secrets. The workflow temporarily stores store responses during execution, removes the temporary file on normal cleanup, and does not intentionally publish raw responses. Generic execution logs and summaries may be visible in the public GitHub repository and retained according to GitHub's settings. Historical upstream repository content is not affected by these safeguards. Telegram messages remain subject to Telegram's storage and deletion controls. The optional controller stores settings and dispatch state in a D1 database, not chat history. Its API credentials are stored in Worker secrets.
 
 ## 5. Control and deletion
 
-The owner can stop the workflow, delete its GitHub Secrets, remove workflow runs where GitHub permits, revoke the bot token through BotFather, and delete Telegram messages. Deletion from this project does not necessarily remove copies retained by third-party providers.
+The owner can stop the workflow, delete its GitHub Secrets, remove workflow runs where GitHub permits, revoke the bot token through BotFather, delete Telegram messages, and, if the optional controller is deployed, remove the webhook, Worker secrets and its database. Deletion from this project does not necessarily remove copies retained by third-party providers.
 
 ## 6. Contact and changes
 
