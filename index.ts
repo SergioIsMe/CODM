@@ -1,9 +1,7 @@
 #!/usr/bin/env bun
 import { parseArgs } from "node:util";
 
-const UA =
-  "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
-  "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
+const UA = "CODM-AUTO-GIFT/1.0";
 
 const LEAP = "https://shopapi.codashop.com";
 const WHITELABEL_ID = 1;
@@ -36,6 +34,7 @@ async function httpJson(
       method: "POST",
       headers: h,
       body: JSON.stringify(payload),
+      redirect: "error",
       signal: AbortSignal.timeout(30_000),
     });
     const text = await res.text();
@@ -112,6 +111,7 @@ async function validate(
 
     const [st, data] = await validateOnce(playerId, country, r);
 
+    if (st === 401 || st === 403 || st === 429) return [null, "Store access restricted", null];
     if (st !== 200 || data?._network_error) {
       lastErr = `validate via ${r}: HTTP ${st} ${JSON.stringify(data).slice(0, 200)}`;
       continue;
@@ -120,12 +120,7 @@ async function validate(
     // Wrong country: API tells us the home country
     if (data.errorCode === -200) {
       const home = data.homeBaseCountry2Name;
-      if (home) {
-        const [res, err, meta] = await validate(playerId, home, region, seen);
-        if (res) return [res, err, meta];
-        lastErr = err;
-        continue;
-      }
+      if (home) return [null, "Account country mismatch; check settings manually.", null];
       lastErr = `validate via ${r}: -200 but no homeBaseCountry2Name`;
       continue;
     }
@@ -170,7 +165,7 @@ async function productPage(
   const errs: string[] = [];
   let data: any = null;
 
-  for (const loc of [locale, `ar-${country.toLowerCase()}`, "en-in"]) {
+  for (const loc of [locale]) {
     const [st, d] = await httpJson(
       LEAP + "/productPage",
       { productPath, locale: loc, whitelabelId: WHITELABEL_ID },
@@ -348,41 +343,47 @@ async function claim(
 ): Promise<HttpResult> {
   try {
     const body = new URLSearchParams(form).toString();
+    if (!allowedClaimUrl(sku.buyUrl)) return [0, {}];
     const res = await fetch(sku.buyUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
         "User-Agent": UA,
         Accept: "application/json, text/plain, */*",
-        Referer: "https://store.callofdutymobile.com/",
+
       },
       body,
+      redirect: "error",
       signal: AbortSignal.timeout(30_000),
     });
     const raw = await res.text();
     try {
-      return [200, JSON.parse(raw)];
+      return [res.status, JSON.parse(raw)];
     } catch {
-      return [200, { _raw: raw.slice(0, 500) }];
+      return [res.status, {}];
     }
   } catch (e) {
     return [0, { _network_error: String(e) }];
   }
 }
 
-function pickFreebie(freebies: Freebie[], claimAll: boolean): Freebie[] {
-  const avail = freebies.filter((f) => f.status === "ACTIVE" && !!f.remaining);
-  // Tuple sort: (refreshRate != DAILY, remaining == 0) — false < true
-  avail.sort((a, b) => {
-    const aNotDaily = a.refreshRate !== DAILY_REFRESH_RATE;
-    const bNotDaily = b.refreshRate !== DAILY_REFRESH_RATE;
-    if (aNotDaily !== bNotDaily) return aNotDaily ? 1 : -1;
-    const aZero = a.remaining === 0;
-    const bZero = b.remaining === 0;
-    if (aZero !== bZero) return aZero ? 1 : -1;
-    return 0;
-  });
-  return claimAll ? avail : avail.slice(0, 1);
+export function allowedClaimUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" && !url.username && !url.password &&
+      !url.port && (url.hostname === "store.callofdutymobile.com" ||
+      url.hostname === "shopapi.codashop.com" ||
+      /^order-(sa|sg|us|eu|me|la|af)\.codashop\.com$/.test(url.hostname)) &&
+      /claim/i.test(url.pathname);
+  } catch { return false; }
+}
+
+export function pickFreebie(freebies: Freebie[]): Freebie[] {
+  return freebies.filter(f => f.status === "ACTIVE" &&
+    typeof f.remaining === "number" && f.remaining > 0 &&
+    f.refreshRate === DAILY_REFRESH_RATE && f.limit === 1 &&
+    typeof f.skuId === "string" && !!f.skuId &&
+    allowedClaimUrl(f.buyUrl)).slice(0, 1);
 }
 
 async function main(): Promise<number> {
@@ -405,11 +406,19 @@ async function main(): Promise<number> {
     );
     return 1;
   }
+  if (process.env.CODM_AUTOMATION_ALLOWED !== "true") {
+    console.error("Live store access is disabled; obtain operator permission first.");
+    return 1;
+  }
   const playerId = positionals[0]!;
 
   const asJson = Boolean(values.json);
   const countryGuess = String(values.country).toUpperCase();
   const regionArg = String(values.region);
+  if (!/^[A-Z]{2}$/.test(countryGuess) || !FALLBACK_REGIONS.includes(regionArg) || values.all || values.status) {
+    console.error("Explicit supported country and region required; one daily reward only.");
+    return 1;
+  }
 
   const out: any = {
     region: regionArg,
@@ -472,7 +481,7 @@ async function main(): Promise<number> {
     return 3;
   }
 
-  const targets = pickFreebie(freebies!, Boolean(values.all));
+  const targets = pickFreebie(freebies!);
   out.freebies = freebies;
   if (targets.length === 0) {
     let msg = "no claimable freebie: ";
@@ -536,8 +545,8 @@ async function main(): Promise<number> {
       continue;
     }
 
-    const [, resp] = await claim(sku, form);
-    const code = resp.RESULT_CODE;
+    const [httpStatus, resp] = await claim(sku, form);
+    const code = httpStatus >= 200 && httpStatus < 300 ? resp?.RESULT_CODE : undefined;
     const codeName = RESULT_CODES[code] ?? `UNKNOWN(${code})`;
 
     const responseFiltered = Object.fromEntries(
@@ -601,4 +610,4 @@ async function main(): Promise<number> {
   return exitCode;
 }
 
-process.exit(await main());
+if (import.meta.main) process.exit(await main());
