@@ -10,7 +10,7 @@ Auto-Collect is an unofficial, personal project for managing eligible free gamin
 
 ## 2. Data processed
 
-The configured gaming Player ID, account country and store region are used to identify the owner's gaming account and request eligible rewards when the store integration is enabled. Store responses may contain account details, reward availability and transaction identifiers, which the workflow processes temporarily. The configured Telegram Chat ID and bot API token are used to send notifications. Notification content includes a generic result, timestamp and a link to the GitHub Actions run.
+The configured gaming Player ID, account country and store region are used to identify the owner's gaming account and request eligible rewards when the store integration is enabled. Store responses may contain account details, reward availability and transaction identifiers, which the workflow processes temporarily. The configured Telegram Chat ID and bot API token are used to send notifications. Notification content includes a generic result, reward category when available, and timestamp.
 
 The original notification workflow does not retrieve incoming Telegram messages. If the optional Telegram control panel is deployed, Telegram sends message and button-press updates to the controller; it checks the sender against the configured owner and processes supported commands, settings and time values. Other updates are ignored. The project does not intentionally retain message text or maintain a chat-message archive. It does not request gaming passwords, payment card details or payment credentials.
 
