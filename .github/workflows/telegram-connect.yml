@@ -84,7 +84,15 @@ jobs:
                   print('Worker accepted authenticated menu test: HTTP ' + str(response.status))
               print('The owner should receive the menu. If absent, verify OWNER_ID in Cloudflare matches TELEGRAM_CHAT_ID.')
           except urllib.error.HTTPError as err:
-              print('::error::Worker returned HTTP ' + str(err.code) + '. 403: compare webhook secrets; 404: check deployment and URL; 500: check D1 binding and Telegram token in Cloudflare.')
+              body = err.read(2048).strip()
+              if err.code == 403 and body == b'Forbidden':
+                  print('::error::Worker rejected webhook authentication: runtime WEBHOOK_SECRET is absent or differs from GitHub.')
+              elif err.code == 403:
+                  print('::error::HTTP 403 from an unexpected responder. Check Cloudflare Access and active Worker deployment.')
+              elif err.code == 500 and body == b'Temporary error':
+                  print('::error::Worker authentication passed but command handling failed. Check runtime D1 binding, OWNER_ID and Telegram bot token.')
+              else:
+                  print('::error::Worker returned HTTP ' + str(err.code) + '. Check active deployment and Worker logs.')
               sys.exit(1)
           except Exception:
               print('::error::Worker could not be reached for authenticated test.')
