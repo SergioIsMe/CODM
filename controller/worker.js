@@ -95,10 +95,11 @@ async function dispatch(env) {
 export default {
   async fetch(request,env) {
     const url=new URL(request.url);
+    if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.1)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
     if(request.method!=="POST"||url.pathname!=="/telegram") return new Response("Not found",{status:404});
-    if(!env.WEBHOOK_SECRET||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET) return new Response("Forbidden",{status:403});
+    if(!env.WEBHOOK_SECRET||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET) return new Response("Forbidden",{status:403,headers:{"X-Auto-Collect":"v2.1"}});
     try { await handle(env,await request.json()); return new Response("OK"); }
-    catch { return new Response("Temporary error",{status:500}); }
+    catch { console.error("Auto-Collect: command processing failed"); return new Response("Temporary error",{status:500,headers:{"X-Auto-Collect":"v2.1"}}); }
   },
   async scheduled(event,env,ctx) {ctx.waitUntil(dispatch(env));}
 };
