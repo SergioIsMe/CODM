@@ -5,8 +5,8 @@ const times = ["03:15","06:00","08:30","12:00","18:00","23:00"];
 const kb = (...rows) => ({inline_keyboard: rows});
 const btn = (text, callback_data) => ({text, callback_data});
 const back = [btn("« Назад", "main")];
-const validTime = value => /^(0[3-9]|1[0-9]|2[0-3]):[0-5][0-9]$/.test(value);
-function localClock(date = new Date()) {
+export const validTime = value => /^(0[3-9]|1[0-9]|2[0-3]):[0-5][0-9]$/.test(value);
+export function localClock(date = new Date()) {
   const parts = Object.fromEntries(new Intl.DateTimeFormat("en-GB", {
     timeZone: TZ, year:"numeric", month:"2-digit", day:"2-digit",
     hour:"2-digit", minute:"2-digit", hourCycle:"h23"
@@ -29,7 +29,7 @@ async function telegram(env, method, data) {
   }
   return out.result;
 }
-function menu(s, page="main") {
+export function menu(s, page="main") {
   if(page==="notify") return {
     text:"🔔 Уведомления\n\n"+(s.notifications?"Включены: результаты и ошибки.":"Выключены: обычные результаты не отправляются."),
     reply_markup:kb([btn(s.notifications?"🔕 Выключить":"🔔 Включить", s.notifications?"notify:0":"notify:1")],back)
@@ -39,11 +39,11 @@ function menu(s, page="main") {
     reply_markup:kb(...[0,2,4].map(i=>times.slice(i,i+2).map(t=>btn((t===s.collect_time?"✓ ":"")+t,"time:"+t))),back)
   };
   return {
-    text:"🎮 AUTO-COLLECT v2.0\n\nCOD Mobile Global\nАвтосбор: "+(s.enabled?"🟢 включён":"🔴 выключен")+"\nУведомления: "+(s.notifications?"включены":"выключены")+"\nВремя: "+s.collect_time+" (Киев)\nПоследняя отправка задачи: "+(s.last_day||"—")+"\nСтатус отправки: "+s.dispatch_status,
+    text:"🎮 AUTO-COLLECT v2.0\n\nCOD Mobile Global\nАвтосбор: "+(s.enabled?"🟢 включён":"🔴 выключен")+"\nУведомления: "+(s.notifications?"включены":"выключены")+"\nВремя: "+s.collect_time+" (Киев)\nПоследняя отправка задачи: "+(s.last_day||"—")+"\nСтатус отправки: "+({not_started:"ещё не запускался",pending:"запускается",dispatched:"задача передана в GitHub",rejected:"GitHub отклонил запрос",unconfirmed:"не подтверждён"}[s.dispatch_status]??"неизвестно"),
     reply_markup:kb([btn(s.enabled?"⏸ Выключить":"▶️ Включить",s.enabled?"enable:0":"enable:1"),btn("🔔 Уведомления","notify")],[btn("🕒 Настройки времени","time")],[btn("🔄 Обновить","main"),{text:"📊 GitHub",url:"https://github.com/"+REPO+"/actions"}])
   };
 }
-function owner(env, from, chat) {
+export function owner(env, from, chat) {
   return !!from && chat?.type==="private" && String(from.id)===String(env.OWNER_ID) && String(chat.id)===String(env.OWNER_ID);
 }
 async function handle(env, update) {
@@ -79,7 +79,7 @@ async function dispatch(env) {
   try {
     const res=await fetch("https://api.github.com/repos/"+REPO+"/actions/workflows/claim.yml/dispatches",{
       method:"POST",headers:{"Authorization":"Bearer "+env.GITHUB_TOKEN,"Accept":"application/vnd.github+json","User-Agent":"Auto-Collect-Controller","Content-Type":"application/json"},
-      body:JSON.stringify({ref:"master",inputs:{telegram_test:"false",notifications_enabled:String(!!s.notifications)}}),
+      body:JSON.stringify({ref:"master",inputs:{telegram_test:"false",notifications_enabled:String(!!s.notifications),controller_dispatch:"true"}}),
       redirect:"error",signal:AbortSignal.timeout(15000)
     });
     if(res.ok) status="dispatched";
