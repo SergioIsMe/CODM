@@ -83,7 +83,7 @@ def report(env, stickers):
         if stickers and len(ids) != 3:
             text += "\n\nНужно сопоставить ящики по порядку в наборе."
     elif env.get("CLAIM_RESULT") != "success":
-        text += "❌ Сбор не подтверждён.\nПроверь GitHub Actions. При необходимости останови автосбор."
+        text += "❌ Сбор не подтверждён.\nНаграда не подтверждена. При необходимости останови автосбор."
     elif env.get("REWARD_STATUS") == "claimed":
         text += "✅ Награда успешно запрошена\n\n"
         reward = env.get("REWARD_NAME", "")
@@ -115,8 +115,7 @@ def main():
     stickers = get_pack(token) if needs_pack else []
     text, entities = report(os.environ, stickers)
     stamp = datetime.now(ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M")
-    link = "https://github.com/" + os.environ["GITHUB_REPOSITORY"] + "/actions/runs/" + os.environ["GITHUB_RUN_ID"]
-    text += "\n\n🕒 " + stamp + " (Киев)\n" + link
+    text += "\n\n🕒 " + stamp + " (Киев)"
     payload = {"chat_id": chat, "text": text, "link_preview_options": {"is_disabled": True}}
     if entities:
         payload["entities"] = entities
