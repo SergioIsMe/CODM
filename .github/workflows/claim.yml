@@ -1,7 +1,7 @@
 name: CODM AUTO GIFT
 on:
   push:
-    paths: ['index.ts', 'index.test.ts', '.github/workflows/claim.yml']
+    paths: ['index.ts', 'index.test.ts', 'controller/**', '.github/workflows/claim.yml']
   schedule:
     - cron: "30 6 * * *"
   workflow_dispatch:
@@ -14,6 +14,10 @@ on:
         description: 'Send result to Telegram'
         type: boolean
         default: true
+      controller_dispatch:
+        description: 'Dispatch from configured Telegram controller'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -34,7 +38,7 @@ jobs:
         run: bun test
   claim:
     needs: test
-    if: ${{ vars.CODM_AUTOMATION_ALLOWED == 'true' && github.event_name != 'push' && !inputs.telegram_test && (github.event_name != 'schedule' || vars.AUTO_COLLECT_CONTROLLER != 'true') }}
+    if: ${{ vars.CODM_AUTOMATION_ALLOWED == 'true' && github.event_name != 'push' && !inputs.telegram_test && (github.event_name != 'schedule' || vars.AUTO_COLLECT_CONTROLLER != 'true') && (!inputs.controller_dispatch || vars.AUTO_COLLECT_CONTROLLER == 'true') }}
     outputs:
       reward_status: ${{ steps.reward.outputs.status }}
       reward_name: ${{ steps.reward.outputs.reward_name }}
@@ -107,7 +111,7 @@ jobs:
   notify:
     name: Telegram notification
     needs: [test, claim]
-    if: ${{ always() && !cancelled() && github.event_name != 'push' && (inputs.telegram_test || (vars.CODM_AUTOMATION_ALLOWED == 'true' && (github.event_name != 'schedule' || vars.AUTO_COLLECT_CONTROLLER != 'true') && (github.event_name != 'workflow_dispatch' || inputs.notifications_enabled))) }}
+    if: ${{ always() && !cancelled() && github.event_name != 'push' && (inputs.telegram_test || (vars.CODM_AUTOMATION_ALLOWED == 'true' && (github.event_name != 'schedule' || vars.AUTO_COLLECT_CONTROLLER != 'true') && (!inputs.controller_dispatch || vars.AUTO_COLLECT_CONTROLLER == 'true') && (github.event_name != 'workflow_dispatch' || inputs.notifications_enabled))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
