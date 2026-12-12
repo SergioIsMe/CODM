@@ -30,9 +30,11 @@ jobs:
               secret = os.environ['WEBHOOK_SECRET']
               url = urllib.parse.urlsplit(os.environ['WORKER_URL'].strip())
               if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token):
-                  raise ValueError()
+                  print('::error::TELEGRAM_BOT_TOKEN has invalid format.')
+                  sys.exit(1)
               if not re.fullmatch(r'[A-Za-z0-9_-]{32,256}', secret):
-                  raise ValueError()
+                  print('::error::WEBHOOK_SECRET must contain 32 to 256 ASCII letters, digits, underscores or hyphens only.')
+                  sys.exit(1)
               if (url.scheme != 'https' or not re.fullmatch(r'auto-collect-controller\.[a-z0-9-]+\.workers\.dev', url.netloc)
                   or url.path not in ('', '/', '/telegram', '/telegram/') or url.query or url.fragment):
                   raise ValueError()
@@ -60,7 +62,7 @@ jobs:
               if result.get('url') != target:
                   raise ValueError()
           except Exception:
-              print('::error::Telegram webhook registration could not be confirmed.')
+              print('::error::Telegram API registration could not be confirmed; check bot token and Worker availability.')
               sys.exit(1)
           print('Webhook registered. Send /start to Auto-Collect to test the menu.')
           PY
