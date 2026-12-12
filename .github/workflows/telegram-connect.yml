@@ -1,0 +1,66 @@
+name: Connect Telegram menu
+on:
+  workflow_dispatch:
+    inputs:
+      worker_url:
+        description: 'Public HTTPS URL of your auto-collect-controller Worker'
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  connect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Register protected Telegram webhook
+        env:
+          WORKER_URL: ${{ inputs.worker_url }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys, urllib.request, urllib.parse
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect())
+          try:
+              token = os.environ['TELEGRAM_BOT_TOKEN']
+              secret = os.environ['WEBHOOK_SECRET']
+              url = urllib.parse.urlsplit(os.environ['WORKER_URL'].strip())
+              if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token):
+                  raise ValueError()
+              if not re.fullmatch(r'[A-Za-z0-9_-]{32,256}', secret):
+                  raise ValueError()
+              if (url.scheme != 'https' or not re.fullmatch(r'auto-collect-controller\.[a-z0-9-]+\.workers\.dev', url.netloc)
+                  or url.path not in ('', '/', '/telegram', '/telegram/') or url.query or url.fragment):
+                  raise ValueError()
+              target = 'https://' + url.netloc + '/telegram'
+          except Exception:
+              print('::error::Check Worker URL and both GitHub Secrets; use the same webhook secret as Cloudflare.')
+              sys.exit(1)
+          def api(method, data):
+              req = urllib.request.Request(
+                  'https://api.telegram.org/bot' + token + '/' + method,
+                  data=json.dumps(data).encode(), method='POST',
+                  headers={'Content-Type':'application/json'})
+              with opener.open(req, timeout=15) as response:
+                  obj = json.load(response)
+                  if obj.get('ok') is not True:
+                      raise ValueError()
+                  return obj.get('result')
+          try:
+              info = api('getMe', {})
+              if info.get('username','').lower() != 'auto_rewardbot':
+                  raise ValueError()
+              api('setWebhook', {'url':target, 'secret_token':secret,
+                  'allowed_updates':['message','callback_query'], 'max_connections':1})
+              result = api('getWebhookInfo', {})
+              if result.get('url') != target:
+                  raise ValueError()
+          except Exception:
+              print('::error::Telegram webhook registration could not be confirmed.')
+              sys.exit(1)
+          print('Webhook registered. Send /start to Auto-Collect to test the menu.')
+          PY
