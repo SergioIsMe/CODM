@@ -1,52 +1,23 @@
-# CODM Daily Claim
+# CODM AUTO GIFT — personal fork
 
-Auto-claims the free DAILY GIFT (Legendary Secret Cache) from the official
-Call of Duty: Mobile web store, every day, with no manual work.
-Runs in GitHub Actions, so it works even when your PC or phone is off.
+A personal adaptation of [Andres6936/CODM](https://github.com/Andres6936/CODM), with original attribution to [Nexora (sadisticblooper)](https://github.com/sadisticblooper/CODM-Daily-Claim).
 
-## What it does
+## Status
 
-The store gives every account one free "DAILY GIFT" per day. You can claim
-it manually at store.callofdutymobile.com, but that means opening the site,
-entering your Player ID and clicking CLAIM GIFT every single day.
-This repo does exactly what the site's own button does, on a schedule, so
-the gift is claimed automatically before you even wake up.
+Live store access is disabled by default. The upstream script uses store endpoints; their availability and permission for automated use have not been verified. Obtain written permission from the store operator before enabling live access. Never bypass CAPTCHA, access restrictions or reward limits.
 
-## How it works
+## Offline checks
 
-The script `codm_claim.py` replicates the requests the official store makes in its browser, in the same order:
+In GitHub, open **Actions → CODM AUTO GIFT → Run workflow**. This runs the tests without making requests to the store while live access is disabled. The tests check URL validation, daily reward eligibility and the one-reward limit. They do not verify real gift delivery.
 
-1. **Lookup** - sends your Player ID to the store's validation API, which returns your profile (nickname, short ID, rank) and your account's home country.
-2. **Product** - fetches the store page for your country (for example `/in/codm` for India, `/iq/codm` for Iraq).
-3. **Freebies** - asks for your available items and picks the daily gift.
-4. **Token** - gets a short-lived claim token, same as the browser does when you click CLAIM GIFT.
-5. **Claim** - posts the claim to the store's claim endpoint. One request, same as the button.
+## Configuration
 
-If the gift was already claimed that day, the script says so and exits quietly.
-If the claim fails, it exits with an error so the workflow run shows up as failed in GitHub.
+Only after store authorization, configure account values in **Settings → Secrets and variables → Actions**. Repository secrets are CODM_USERNAME (your own Player ID), CODM_COUNTRY (actual account country, two uppercase letters), CODM_REGION (actual supported store region). Do not commit account identifiers or passwords. Live access requires explicit permission and the repository authorization flag; do not enable it merely to test the script.
 
-The account's home country is detected from the validation response, so a single
-script handles every country the store supports. The claim endpoint is also taken
-from the API response, so there is no hardcoded list of regions to maintain.
+## Schedule and privacy
 
-## Setup
+06:30 UTC every day (08:30 Kyiv standard time, 09:30 Kyiv summer time if DST applies). GitHub can delay scheduled runs or disable inactive public-repository schedules. Actions uses read-only repository permissions, prevents overlapping runs, and publishes only a generic status, not raw server responses. Old upstream output and history remain unchanged. A failed claim is not retried within the same run; review manually and disable the workflow if needed. No paid purchases, game launch, or CAPTCHA handling. The actual store integration is untested.
 
-1. Put this repo in your GitHub account (or fork it).
-2. Open `.github/workflows/claim.yml`.
-3. Replace the `USERNAME` value with your CODM Player ID/ CODM USERNAME.
-4. Push. That's it.
+## Original attribution
 
-The workflow runs daily at 06:30 UTC. You can also trigger it manually from the Actions tab.
-
-## Output
-
-Each run writes the full JSON response to `output/claim-YYYY-MM-DD.json`, committed to
-the repo, so you can see what happened on any given day.
-
-## Notes
-
-- Only run this against your own account. A claim uses up that account's daily limit.
-
-### Thanks to Nexora (sadisticblooper)
-
-[Original Repository](https://github.com/sadisticblooper/CODM-Daily-Claim)
+[Andres6936/CODM](https://github.com/Andres6936/CODM) and [Nexora](https://github.com/sadisticblooper/CODM-Daily-Claim). No additional license is asserted for upstream code.
