@@ -17,10 +17,11 @@ jobs:
         env:
           WORKER_URL: ${{ inputs.worker_url }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
         run: |
           python3 - <<'PY'
-          import json, os, re, sys, urllib.request, urllib.parse
+          import json, os, re, sys, urllib.request, urllib.parse, urllib.error
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, *args, **kwargs):
                   return None
@@ -56,6 +57,11 @@ jobs:
               info = api('getMe', {})
               if info.get('username','').lower() != 'auto_rewardbot':
                   raise ValueError()
+              previous = api('getWebhookInfo', {})
+              error = previous.get('last_error_message', '')
+              match = re.search(r'\b(403|404|500|502|503|504)\b', error)
+              if error:
+                  print('Previous Telegram delivery error: HTTP ' + match.group(1) if match else 'Previous Telegram delivery error: other delivery issue.')
               api('setWebhook', {'url':target, 'secret_token':secret,
                   'allowed_updates':['message','callback_query'], 'max_connections':1})
               result = api('getWebhookInfo', {})
@@ -64,5 +70,23 @@ jobs:
           except Exception:
               print('::error::Telegram API registration could not be confirmed; check bot token and Worker availability.')
               sys.exit(1)
-          print('Webhook registered. Send /start to Auto-Collect to test the menu.')
+          print('Webhook registered.')
+          try:
+              chat = os.environ.get('TELEGRAM_CHAT_ID', '')
+              if not re.fullmatch(r'[1-9][0-9]*', chat):
+                  print('::error::TELEGRAM_CHAT_ID invalid; check the owner ID.')
+                  sys.exit(1)
+              uid = int(chat)
+              probe = {'message': {'message_id': 1, 'from': {'id': uid}, 'chat': {'id': uid, 'type': 'private'}, 'text': '/start'}}
+              req = urllib.request.Request(target, data=json.dumps(probe).encode(),
+                  headers={'Content-Type':'application/json','X-Telegram-Bot-Api-Secret-Token':secret}, method='POST')
+              with opener.open(req, timeout=20) as response:
+                  print('Worker accepted authenticated menu test: HTTP ' + str(response.status))
+              print('The owner should receive the menu. If absent, verify OWNER_ID in Cloudflare matches TELEGRAM_CHAT_ID.')
+          except urllib.error.HTTPError as err:
+              print('::error::Worker returned HTTP ' + str(err.code) + '. 403: compare webhook secrets; 404: check deployment and URL; 500: check D1 binding and Telegram token in Cloudflare.')
+              sys.exit(1)
+          except Exception:
+              print('::error::Worker could not be reached for authenticated test.')
+              sys.exit(1)
           PY
