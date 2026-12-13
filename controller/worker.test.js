@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { validTime, localClock, menu, owner } from "./worker.js";
+import worker, { validTime, localClock, menu, owner, webhookKey } from "./worker.js";
 
 test("accepts only times within the reward day", () => {
   for(const t of ["03:00","08:30","23:59"]) expect(validTime(t)).toBe(true);
@@ -22,4 +22,15 @@ test("menu explicitly toggles collection and notifications", () => {
   expect(menu({...s,enabled:1}).reply_markup.inline_keyboard[0][0].callback_data).toBe("enable:0");
   expect(menu(s,"notify").reply_markup.inline_keyboard[0][0].callback_data).toBe("notify:0");
   expect(menu(s,"time").reply_markup.inline_keyboard.flat().some(x=>x.callback_data==="time:08:30")).toBe(true);
+});
+
+test("webhook uses a derived key and rejects unauthorized requests", async () => {
+  const env={WEBHOOK_SECRET:"test-secret-123",TELEGRAM_BOT_TOKEN:"123:test-token",OWNER_ID:"123"};
+  const key=await webhookKey(env);
+  expect(key).toMatch(/^[0-9a-f]{64}$/);
+  expect(await webhookKey({...env,WEBHOOK_SECRET:"different"})).not.toBe(key);
+  const request=new Request("https://example.test/telegram",{method:"POST",headers:{"X-Telegram-Bot-Api-Secret-Token":"test-secret-123"},body:"{}"});
+  expect((await worker.fetch(request,env)).status).toBe(403);
+  const mismatch=new Request("https://example.test/telegram",{method:"POST",headers:{"X-Telegram-Bot-Api-Secret-Token":key},body:JSON.stringify({probe:true,owner:"456"})});
+  expect((await worker.fetch(mismatch,env)).status).toBe(409);
 });
