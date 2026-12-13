@@ -393,6 +393,7 @@ async function main(): Promise<number> {
       country: { type: "string", default: "IN" },
       region: { type: "string", default: "auto" },
       "dry-run": { type: "boolean", default: false },
+      "check-only": { type: "boolean", default: false },
       json: { type: "boolean", default: false },
       status: { type: "string" },
       all: { type: "boolean", default: false },
@@ -497,6 +498,12 @@ async function main(): Promise<number> {
     out.error = msg;
     console.log(asJson ? JSON.stringify(out, null, 2) : msg);
     return 2;
+  }
+
+  // Check-only mode stops before creating any order token or requesting a reward.
+  if (values["check-only"]) {
+    console.log(JSON.stringify({ok:true,step:"eligible",eligible:true}));
+    return 0;
   }
 
   // --- Claim loop ---
