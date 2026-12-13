@@ -21,11 +21,15 @@ async function state(env) {
   return env.DB.prepare("SELECT * FROM settings WHERE id=1").first();
 }
 async function telegram(env, method, data) {
-  const res = await fetch("https://api.telegram.org/bot"+env.TELEGRAM_BOT_TOKEN+"/"+method,{
+  const token=String(env.TELEGRAM_BOT_TOKEN||"").trim();
+  if(!/^[0-9]+:[A-Za-z0-9_-]+$/.test(token)) throw new Error("invalid_bot_token");
+  const res = await fetch("https://api.telegram.org/bot"+token+"/"+method,{
     method:"POST", headers:{"Content-Type":"application/json"},
-    body:JSON.stringify(data), redirect:"error", signal:AbortSignal.timeout(15000)
+    body:JSON.stringify(data), redirect:"manual", signal:AbortSignal.timeout(15000)
   });
-  const out = await res.json();
+  if(res.status>=300&&res.status<400) throw new Error("telegram_redirect_rejected");
+  let out;
+  try { out=await res.json(); } catch { throw new Error("telegram_non_json_"+res.status); }
   if (!res.ok || !out.ok) {
     if (method === "editMessageText" && out.description?.includes("message is not modified")) return;
     const status=Number(out.error_code||res.status);
@@ -87,7 +91,7 @@ async function dispatch(env) {
     const res=await fetch("https://api.github.com/repos/"+REPO+"/actions/workflows/claim.yml/dispatches",{
       method:"POST",headers:{"Authorization":"Bearer "+env.GITHUB_TOKEN,"Accept":"application/vnd.github+json","User-Agent":"Auto-Collect-Controller","Content-Type":"application/json"},
       body:JSON.stringify({ref:"master",inputs:{telegram_test:"false",notifications_enabled:String(!!s.notifications),controller_dispatch:"true"}}),
-      redirect:"error",signal:AbortSignal.timeout(15000)
+      redirect:"manual",signal:AbortSignal.timeout(15000)
     });
     if(res.ok) status="dispatched";
     else status="rejected";
@@ -149,7 +153,7 @@ async function pollTelegram(env) {
     console.log("AC: polling completed");
   } catch(err) {
     const msg=String(err?.message||"");
-    const safe=/^telegram_http_(?:[45][0-9]{2}|unknown)$/.test(msg)?msg:msg==="Wrong bot"?"wrong_bot":msg==="Wrong chat"?"wrong_chat":"request_or_runtime_failed";
+    const safe=/^telegram_http_(?:[45][0-9]{2}|unknown)$/.test(msg)?msg:msg==="Wrong bot"?"wrong_bot":msg==="Wrong chat"?"wrong_chat":/^(invalid_bot_token|telegram_redirect_rejected|telegram_non_json_[0-9]{3})$/.test(msg)?msg:err?.name==="TimeoutError"?"network_timeout":err?.name==="TypeError"?"network_or_runtime_type_error":"request_or_runtime_failed";
     await mark(stage,safe);
   } finally {
     await env.DB.prepare("UPDATE telegram_poll SET lease_until=0 WHERE id=1 AND lease_until=?").bind(lease).run();
@@ -159,7 +163,7 @@ async function pollTelegram(env) {
 export default {
   async fetch(request,env) {
     const url=new URL(request.url);
-    if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.4 polling)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
+    if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.5 polling)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
     if(request.method==="GET"&&url.pathname==="/diagnostic") {
       const headers={"Cache-Control":"no-store","X-Auto-Collect":"v2.2"};
       if(!env.WEBHOOK_SECRET||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET) return new Response("Forbidden",{status:403,headers});
