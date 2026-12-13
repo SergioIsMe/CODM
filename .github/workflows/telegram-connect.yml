@@ -1,32 +1,45 @@
 name: Connect Telegram menu
 on:
+  push:
+    branches: [master]
+    paths: ['.github/workflows/telegram-connect.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  check:
+  migrate:
     runs-on: ubuntu-latest
+    timeout-minutes: 2
     steps:
-      - name: Check polling migration
+      - name: Disable legacy webhook and verify polling readiness
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
         run: |
           python3 - <<'PY'
           import json,os,re,sys,urllib.request
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+          opener=urllib.request.build_opener(NoRedirect())
           try:
               token=os.environ['TELEGRAM_BOT_TOKEN']
               if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+',token):
                   raise ValueError()
-              req=urllib.request.Request('https://api.telegram.org/bot'+token+'/getWebhookInfo',data=b'{}',headers={'Content-Type':'application/json'})
-              with urllib.request.urlopen(req,timeout=12) as r:
-                  obj=json.load(r)
-              if not obj.get('ok'):
+              def api(method,payload):
+                  req=urllib.request.Request('https://api.telegram.org/bot'+token+'/'+method,data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'},method='POST')
+                  with opener.open(req,timeout=12) as r:
+                      obj=json.load(r)
+                  if obj.get('ok') is not True:
+                      raise ValueError()
+                  return obj['result']
+              if api('getMe',{}).get('username','').lower()!='auto_rewardbot':
                   raise ValueError()
-              if obj['result'].get('url'):
-                  print('::warning::Old webhook still registered. Polling Worker removes it on first successful scheduled execution.')
-                  sys.exit(1)
-              print('Webhook removed. Telegram is ready for polling. This does not prove menu delivery.')
+              if api('getWebhookInfo',{}).get('url'):
+                  api('deleteWebhook',{'drop_pending_updates':False})
+              if api('getWebhookInfo',{}).get('url'):
+                  raise ValueError()
+              print('Legacy webhook removed. Pending updates preserved. Polling mode is available; Cloudflare execution is not yet verified.')
           except Exception:
-              print('::error::Unable to verify Telegram polling mode.')
+              print('::error::Could not verify legacy webhook removal.')
               sys.exit(1)
           PY
