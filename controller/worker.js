@@ -97,7 +97,15 @@ async function dispatch(env) {
 export default {
   async fetch(request,env) {
     const url=new URL(request.url);
-    if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.1)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
+    if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.2)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
+    if(request.method==="GET"&&url.pathname==="/diagnostic") {
+      const headers={"Cache-Control":"no-store","X-Auto-Collect":"v2.2"};
+      if(!env.WEBHOOK_SECRET||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET) return new Response("Forbidden",{status:403,headers});
+      const result={auth:"ok",owner:String(env.OWNER_ID)===request.headers.get("X-Expected-Owner")?"ok":"mismatch",database:"failed",telegram:"failed"};
+      try { if(await state(env)) result.database="ok"; } catch {}
+      try { const bot=await telegram(env,"getMe",{}); result.telegram=bot.username?.toLowerCase()==="auto_rewardbot"?"ok":"wrong_bot"; } catch {}
+      return Response.json(result,{headers});
+    }
     if(request.method!=="POST"||url.pathname!=="/telegram") return new Response("Not found",{status:404});
     if(!env.WEBHOOK_SECRET||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET) { console.log("AC: webhook authentication rejected"); return new Response("Forbidden",{status:403,headers:{"X-Auto-Collect":"v2.1"}}); }
     console.log("AC: webhook authentication passed");
