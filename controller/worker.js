@@ -94,10 +94,53 @@ async function dispatch(env) {
   await env.DB.prepare("UPDATE settings SET dispatch_status=? WHERE id=1 AND last_day=?").bind(status,day).run();
   if(status!=="dispatched"&&s.notifications) await telegram(env,"sendMessage",{chat_id:env.OWNER_ID,text:"⚠️ Не удалось подтвердить запуск автосбора. Повторного запроса сегодня не будет."});
 }
+// Scheduled short polling avoids reliance on a public webhook endpoint.
+async function pollTelegram(env) {
+  if(!env.TELEGRAM_BOT_TOKEN || !/^[1-9][0-9]*$/.test(String(env.OWNER_ID)) || !env.DB) {
+    console.error("AC: missing polling configuration"); return;
+  }
+  await env.DB.batch([
+    env.DB.prepare("CREATE TABLE IF NOT EXISTS telegram_poll (id INTEGER PRIMARY KEY CHECK(id=1), next_offset INTEGER NOT NULL DEFAULT 0, last_update INTEGER NOT NULL DEFAULT 0, lease_until INTEGER NOT NULL DEFAULT 0, ready INTEGER NOT NULL DEFAULT 0)"),
+    env.DB.prepare("INSERT OR IGNORE INTO telegram_poll(id) VALUES (1)")
+  ]);
+  const now=Math.floor(Date.now()/1000), lease=now+180;
+  const lock=await env.DB.prepare("UPDATE telegram_poll SET lease_until=? WHERE id=1 AND lease_until<=?").bind(lease,now).run();
+  if(lock.meta.changes!==1) return;
+  try {
+    const p=await env.DB.prepare("SELECT * FROM telegram_poll WHERE id=1").first();
+    if(!p.ready) {
+      const bot=await telegram(env,"getMe",{});
+      if(bot.username?.toLowerCase()!=="auto_rewardbot") throw new Error("Wrong bot");
+      const chat=await telegram(env,"getChat",{chat_id:env.OWNER_ID});
+      if(chat.type!=="private" || String(chat.id)!==String(env.OWNER_ID)) throw new Error("Wrong chat");
+      const settings=await state(env);
+      await telegram(env,"deleteWebhook",{drop_pending_updates:false});
+      await env.DB.prepare("UPDATE telegram_poll SET ready=1 WHERE id=1 AND lease_until=?").bind(lease).run();
+      await telegram(env,"sendMessage",{chat_id:env.OWNER_ID,...menu(settings)});
+      console.log("AC: polling activated and menu sent");
+    }
+    const offset=now-p.last_update>518400?0:p.next_offset;
+    const updates=await telegram(env,"getUpdates",{offset,limit:3,timeout:0,allowed_updates:["message","callback_query"]});
+    if(!Array.isArray(updates)) throw new Error("Invalid updates");
+    for(const u of updates.sort((a,b)=>a.update_id-b.update_id)) {
+      if(!Number.isSafeInteger(u.update_id)||u.update_id<offset) continue;
+      // Reserve before applying changes, so an interrupted tick cannot replay a command.
+      const saved=await env.DB.prepare("UPDATE telegram_poll SET next_offset=?,last_update=? WHERE id=1 AND lease_until=?").bind(u.update_id+1,now,lease).run();
+      if(saved.meta.changes!==1) break;
+      // Ignore stale queued messages from the old failed webhook.
+      if(u.message && now-Number(u.message.date||0)>600) continue;
+      try { await handle(env,u); } catch { console.error("AC: polled command failed"); }
+    }
+    console.log("AC: polling completed");
+  } finally {
+    await env.DB.prepare("UPDATE telegram_poll SET lease_until=0 WHERE id=1 AND lease_until=?").bind(lease).run();
+  }
+}
+
 export default {
   async fetch(request,env) {
     const url=new URL(request.url);
-    if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.2)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
+    if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.3 polling)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
     if(request.method==="GET"&&url.pathname==="/diagnostic") {
       const headers={"Cache-Control":"no-store","X-Auto-Collect":"v2.2"};
       if(!env.WEBHOOK_SECRET||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET) return new Response("Forbidden",{status:403,headers});
@@ -109,8 +152,11 @@ export default {
     if(request.method!=="POST"||url.pathname!=="/telegram") return new Response("Not found",{status:404});
     if(!env.WEBHOOK_SECRET||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET) { console.log("AC: webhook authentication rejected"); return new Response("Forbidden",{status:403,headers:{"X-Auto-Collect":"v2.1"}}); }
     console.log("AC: webhook authentication passed");
-    try { await handle(env,await request.json()); return new Response("OK"); }
-    catch { console.error("Auto-Collect: command processing failed"); return new Response("Temporary error",{status:500,headers:{"X-Auto-Collect":"v2.1"}}); }
+    // Polling is the only command consumer in this version.
+    return new Response("Polling mode",{status:410});
   },
-  async scheduled(event,env,ctx) {ctx.waitUntil(dispatch(env));}
+  async scheduled(event,env,ctx) {
+    if(event.cron==="* * * * *") ctx.waitUntil(pollTelegram(env).catch(()=>console.error("AC: polling tick failed")));
+    else ctx.waitUntil(dispatch(env));
+  }
 };
