@@ -20,6 +20,7 @@ export function localClock(date = new Date()) {
   return {day: parts.year+"-"+parts.month+"-"+parts.day, time: parts.hour+":"+parts.minute};
 }
 async function state(env) {
+  try { const current=await env.DB.prepare("SELECT * FROM settings WHERE id=1").first(); if(current) return current; } catch { /* initialize on first use */ }
   await env.DB.batch([
     env.DB.prepare("CREATE TABLE IF NOT EXISTS settings (\n  id INTEGER PRIMARY KEY CHECK (id=1),\n  enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0,1)),\n  notifications INTEGER NOT NULL DEFAULT 1 CHECK (notifications IN (0,1)),\n  collect_time TEXT NOT NULL DEFAULT '08:30',\n  last_day TEXT,\n  dispatch_status TEXT NOT NULL DEFAULT 'not_started'\n)"),
     env.DB.prepare("INSERT OR IGNORE INTO settings(id) VALUES (1)")
@@ -31,7 +32,7 @@ async function telegram(env, method, data) {
   if(!/^[0-9]+:[A-Za-z0-9_-]+$/.test(token)) throw new Error("invalid_bot_token");
   const res = await fetch("https://api.telegram.org/bot"+token+"/"+method,{
     method:"POST", headers:{"Content-Type":"application/json"},
-    body:JSON.stringify(data), redirect:"manual", signal:AbortSignal.timeout(15000)
+    body:JSON.stringify(data), redirect:"manual", signal:AbortSignal.timeout(method==="getUpdates"?Math.max(15000,(Number(data.timeout||0)+5)*1000):15000)
   });
   if(res.status>=300&&res.status<400) throw new Error("telegram_redirect_rejected");
   let out;
@@ -64,10 +65,10 @@ async function handle(env, update) {
   const q=update.callback_query, m=q?.message??update.message;
   if(!owner(env,q?.from??m?.from,m?.chat)) { console.log("AC: owner check rejected"); return; }
   console.log("AC: owner check passed");
-  if(q) { try { await telegram(env,"answerCallbackQuery",{callback_query_id:q.id}); } catch { console.log("AC: callback acknowledgement expired or failed"); } }
+  const ack=q?telegram(env,"answerCallbackQuery",{callback_query_id:q.id}).catch(()=>console.log("AC: callback acknowledgement expired or failed")):Promise.resolve();
   let page="main";
-  try { await state(env); } catch { console.error("AC: D1 initialization failed"); throw new Error("D1 initialization failed"); }
-  console.log("AC: D1 initialization passed");
+  try {
+  await state(env);
   if(q) {
     const d=q.data??"";
     if(d==="notify"||d==="time") page=d;
@@ -82,8 +83,11 @@ async function handle(env, update) {
     page="time";
   } else if(!/^\/(start|settings|status|help)(?:@\w+)?(?:\s|$)/.test(m.text??"")) return;
   const view=menu(await state(env),page);
-  if(q) await telegram(env,"editMessageText",{chat_id:m.chat.id,message_id:m.message_id,...view});
-  else { try { await telegram(env,"sendMessage",{chat_id:m.chat.id,...view}); console.log("AC: Telegram send passed"); } catch { console.error("AC: Telegram send failed"); throw new Error("Telegram send failed"); } }
+  if(q) {
+    try { await telegram(env,"editMessageText",{chat_id:m.chat.id,message_id:m.message_id,...view}); }
+    catch(err) { if(err.message!=="telegram_http_400") throw err; await telegram(env,"sendMessage",{chat_id:m.chat.id,...view}); }
+  } else await telegram(env,"sendMessage",{chat_id:m.chat.id,...view});
+  } finally { await ack; }
 }
 async function dispatch(env) {
   if (!env.GITHUB_TOKEN || !env.OWNER_ID || !env.TELEGRAM_BOT_TOKEN || !env.WEBHOOK_SECRET) return;
@@ -151,34 +155,38 @@ async function pollTelegram(env) {
       await env.DB.prepare("UPDATE telegram_poll SET ready=1 WHERE id=1 AND lease_until=?").bind(lease).run();
       console.log("AC: polling activated and menu sent");
     }
-    const offset=now-p.last_update>518400?0:p.next_offset;
-    await mark("getUpdates");
-    const updates=await telegram(env,"getUpdates",{offset,limit:100,timeout:0,allowed_updates:["message","callback_query"]});
-    if(!Array.isArray(updates)) throw new Error("Invalid updates");
-    let cursor=offset, handled=0, errors=0;
+    // Long polling receives new updates as soon as Telegram has them.
+    // Bound each cron invocation below free-plan request limits; no rapid retries on errors.
+    let cursor=now-p.last_update>518400?0:p.next_offset, handled=0, calls=0;
+    const deadline=now*1000+55000;
     const reserve=async next=>{
-      const saved=await env.DB.prepare("UPDATE telegram_poll SET next_offset=?,last_update=? WHERE id=1 AND lease_until=?").bind(next,now,lease).run();
+      const saved=await env.DB.prepare("UPDATE telegram_poll SET next_offset=?,last_update=? WHERE id=1 AND lease_until=?").bind(next,Math.floor(Date.now()/1000),lease).run();
       if(saved.meta.changes!==1) throw new Error("Polling lease lost");
     };
-    for(const u of updates.sort((a,b)=>a.update_id-b.update_id)) {
-      if(!Number.isSafeInteger(u.update_id)||u.update_id<cursor) continue;
-      const q=u.callback_query, m=q?.message??u.message;
-      // Skip stale messages and non-owner updates without a database write for every item.
-      if(!owner(env,q?.from??m?.from,m?.chat)||(u.message&&now-Number(u.message.date||0)>600)) {
-        cursor=u.update_id+1; continue;
+    await mark("getUpdates");
+    while(Date.now()<deadline && handled<6 && calls<10) {
+      const timeout=Math.min(20,Math.max(0,Math.floor((deadline-Date.now())/1000)-2));
+      if(timeout<1) break;
+      calls++;
+      const updates=await telegram(env,"getUpdates",{offset:cursor,limit:100,timeout,allowed_updates:["message","callback_query"]});
+      if(!Array.isArray(updates)) throw new Error("Invalid updates");
+      const before=cursor;
+      for(const u of updates.sort((a,b)=>a.update_id-b.update_id)) {
+        if(!Number.isSafeInteger(u.update_id)||u.update_id<cursor) continue;
+        const q=u.callback_query,m=q?.message??u.message;
+        if(!owner(env,q?.from??m?.from,m?.chat)||(u.message&&Math.floor(Date.now()/1000)-Number(m.date||0)>600)) {
+          cursor=u.update_id+1; continue;
+        }
+        if(handled>=6||Date.now()>=deadline) break;
+        // Save offset only after the command succeeds; setting updates are idempotent.
+        await handle(env,u);
+        cursor=u.update_id+1;
+        await reserve(cursor);
+        handled++;
       }
-      // Bound work per tick; leave remaining valid updates in Telegram's queue.
-      if(handled>=3) break;
-      cursor=u.update_id+1;
-      await reserve(cursor);
-      handled++;
-      try { await handle(env,u); } catch { errors++; console.error("AC: polled command failed"); }
+      if(cursor>before) await reserve(cursor);
     }
-    if(cursor>offset) await reserve(cursor);
-    // Acknowledge only updates that were reserved or deliberately skipped.
-    // A positive offset confirms earlier IDs; returned newer updates stay queued.
-    if(cursor>offset) await telegram(env,"getUpdates",{offset:cursor,limit:1,timeout:0,allowed_updates:["message","callback_query"]});
-    await mark("getUpdates",errors?"command_failed":"ok");
+    await mark("getUpdates","ok");
     console.log("AC: polling completed");
   } catch(err) {
     const msg=String(err?.message||"");
@@ -192,7 +200,7 @@ async function pollTelegram(env) {
 export default {
   async fetch(request,env) {
     const url=new URL(request.url);
-    if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.7 hybrid)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
+    if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.8 hybrid long polling)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
     if(request.method==="GET"&&url.pathname==="/diagnostic") {
       const headers={"Cache-Control":"no-store","X-Auto-Collect":"v2.2"};
       if(!env.WEBHOOK_SECRET||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET) return new Response("Forbidden",{status:403,headers});
