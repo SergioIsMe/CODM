@@ -9,63 +9,70 @@ permissions:
 jobs:
   diagnose:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 2
     steps:
-      - name: Check deployed Worker without exposing secrets
+      - name: Inspect Telegram and Worker independently
         env:
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
         run: |
           python3 - <<'PY'
-          import json, os, re, sys, time, urllib.request, urllib.error
+          import json, os, re, sys, urllib.request, urllib.error
           base='https://auto-collect-controller.simuninsergej815.workers.dev'
           class NoRedirect(urllib.request.HTTPRedirectHandler):
-              def redirect_request(self, *args, **kwargs):
+              def redirect_request(self,*args,**kwargs):
                   return None
           opener=urllib.request.build_opener(NoRedirect())
-          try:
-              for i in range(12):
-                  try:
-                      with opener.open(base+'/health', timeout=5) as r:
-                          if r.read(256).strip()==b'Auto-Collect controller online (v2.2)':
-                              break
-                  except Exception:
-                      pass
-                  time.sleep(5)
-              else:
-                  print('::error::Expected Worker v2.2 not reachable from GitHub.')
-                  sys.exit(1)
-              print('Worker v2.2 reachable.')
-              req=urllib.request.Request(base+'/diagnostic',headers={
-                  'X-Telegram-Bot-Api-Secret-Token':os.environ['WEBHOOK_SECRET'],
-                  'X-Expected-Owner':os.environ['TELEGRAM_CHAT_ID']})
-              with opener.open(req,timeout=25) as r:
-                  result=json.load(r)
-              allowed={'ok','failed','mismatch','wrong_bot'}
-              failed=False
-              for key in ('auth','owner','database','telegram'):
-                  value=result.get(key)
-                  value=value if isinstance(value,str) and value in allowed else 'unexpected'
-                  print(key+': '+value)
-                  failed |= value!='ok'
+          def api(method,data):
               token=os.environ['TELEGRAM_BOT_TOKEN']
               if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+',token):
                   raise ValueError()
-              req=urllib.request.Request('https://api.telegram.org/bot'+token+'/getWebhookInfo',data=b'{}',headers={'Content-Type':'application/json'},method='POST')
+              req=urllib.request.Request('https://api.telegram.org/bot'+token+'/'+method,data=json.dumps(data).encode(),headers={'Content-Type':'application/json'},method='POST')
               with opener.open(req,timeout=12) as r:
-                  info=json.load(r)['result']
-              print('Registered webhook matches: '+str(info.get('url')==base+'/telegram'))
+                  obj=json.load(r)
+              if obj.get('ok') is not True:
+                  raise ValueError()
+              return obj['result']
+          failed=False
+          try:
+              bot=api('getMe',{})
+              print('Telegram bot identity matches: '+str(bot.get('username','').lower()=='auto_rewardbot'))
+              info=api('getWebhookInfo',{})
+              print('Webhook disabled: '+str(not info.get('url')))
               print('Pending Telegram updates: '+str(int(info.get('pending_update_count',0))))
-              error=str(info.get('last_error_message',''))
-              code=re.search(r'\b(400|401|403|404|429|500|502|503|504)\b',error)
-              print('Last delivery error: '+('HTTP '+code.group(1) if code else 'other' if error else 'none'))
-              if failed:
-                  sys.exit(1)
-          except urllib.error.HTTPError as e:
-              print('::error::HTTP '+str(e.code)+'; Worker marker present: '+str(e.headers.get('X-Auto-Collect')=='v2.2'))
-              sys.exit(1)
+              chat=api('getChat',{'chat_id':os.environ['TELEGRAM_CHAT_ID']})
+              print('GitHub owner chat valid: '+str(chat.get('type')=='private' and str(chat.get('id'))==os.environ['TELEGRAM_CHAT_ID']))
+              failed |= bool(info.get('url')) or bot.get('username','').lower()!='auto_rewardbot'
           except Exception:
-              print('::error::Diagnostic connection or response failed.')
-              sys.exit(1)
+              print('::error::Telegram API or owner configuration check failed.')
+              failed=True
+          try:
+              with opener.open(base+'/health',timeout=12) as r:
+                  body=r.read(256).strip()
+                  current=body==b'Auto-Collect controller online (v2.3 polling)'
+                  print('Health HTTP: '+str(r.status)+'; polling build detected: '+str(current))
+                  failed |= not current
+          except urllib.error.HTTPError as e:
+              print('::warning::Worker health HTTP '+str(e.code))
+              failed=True
+          except Exception:
+              print('::warning::Worker health connection failed.')
+              failed=True
+          try:
+              req=urllib.request.Request(base+'/diagnostic',headers={'X-Telegram-Bot-Api-Secret-Token':os.environ['WEBHOOK_SECRET'],'X-Expected-Owner':os.environ['TELEGRAM_CHAT_ID']})
+              with opener.open(req,timeout=25) as r:
+                  obj=json.load(r)
+              for key in ('auth','owner','database','telegram'):
+                  value=obj.get(key)
+                  value=value if isinstance(value,str) and value in {'ok','failed','mismatch','wrong_bot'} else 'unexpected'
+                  print('Worker '+key+': '+value)
+                  failed |= value!='ok'
+          except urllib.error.HTTPError as e:
+              print('::warning::Worker diagnostic HTTP '+str(e.code)+'; Worker marker present: '+str(e.headers.get('X-Auto-Collect')=='v2.2'))
+              failed=True
+          except Exception:
+              print('::warning::Worker diagnostic connection failed.')
+              failed=True
+          sys.exit(1 if failed else 0)
           PY
