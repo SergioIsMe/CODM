@@ -28,7 +28,8 @@ async function telegram(env, method, data) {
   const out = await res.json();
   if (!res.ok || !out.ok) {
     if (method === "editMessageText" && out.description?.includes("message is not modified")) return;
-    throw new Error("Telegram request failed");
+    const status=Number(out.error_code||res.status);
+    throw new Error("telegram_http_"+(Number.isInteger(status)&&status>=400&&status<=599?status:"unknown"));
   }
   return out.result;
 }
@@ -96,30 +97,43 @@ async function dispatch(env) {
 }
 // Scheduled short polling avoids reliance on a public webhook endpoint.
 async function pollTelegram(env) {
-  if(!env.TELEGRAM_BOT_TOKEN || !/^[1-9][0-9]*$/.test(String(env.OWNER_ID)) || !env.DB) {
-    console.error("AC: missing polling configuration"); return;
+  if(!env.DB) { console.error("AC: DB missing"); return; }
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS poll_diagnostics (id INTEGER PRIMARY KEY CHECK(id=1), stage TEXT NOT NULL, result TEXT NOT NULL, updated_at TEXT NOT NULL)").run();
+  let stage="configuration";
+  const mark=async (name,result="running")=>{
+    stage=name;
+    await env.DB.prepare("INSERT INTO poll_diagnostics(id,stage,result,updated_at) VALUES(1,?,?,datetime('now')) ON CONFLICT(id) DO UPDATE SET stage=excluded.stage,result=excluded.result,updated_at=excluded.updated_at").bind(name,result).run();
+  };
+  await mark("configuration");
+  if(!env.TELEGRAM_BOT_TOKEN || !/^[1-9][0-9]*$/.test(String(env.OWNER_ID))) {
+    await mark("configuration",!env.TELEGRAM_BOT_TOKEN?"missing_bot_token":"invalid_owner_id"); return;
   }
   await env.DB.batch([
     env.DB.prepare("CREATE TABLE IF NOT EXISTS telegram_poll (id INTEGER PRIMARY KEY CHECK(id=1), next_offset INTEGER NOT NULL DEFAULT 0, last_update INTEGER NOT NULL DEFAULT 0, lease_until INTEGER NOT NULL DEFAULT 0, ready INTEGER NOT NULL DEFAULT 0)"),
     env.DB.prepare("INSERT OR IGNORE INTO telegram_poll(id) VALUES (1)")
   ]);
   const now=Math.floor(Date.now()/1000), lease=now+180;
+  await mark("lease");
   const lock=await env.DB.prepare("UPDATE telegram_poll SET lease_until=? WHERE id=1 AND lease_until<=?").bind(lease,now).run();
-  if(lock.meta.changes!==1) return;
+  if(lock.meta.changes!==1) { await mark("lease","busy_or_not_acquired"); return; }
   try {
     const p=await env.DB.prepare("SELECT * FROM telegram_poll WHERE id=1").first();
     if(!p.ready) {
+      await mark("getMe");
       const bot=await telegram(env,"getMe",{});
       if(bot.username?.toLowerCase()!=="auto_rewardbot") throw new Error("Wrong bot");
+      await mark("getChat");
       const chat=await telegram(env,"getChat",{chat_id:env.OWNER_ID});
       if(chat.type!=="private" || String(chat.id)!==String(env.OWNER_ID)) throw new Error("Wrong chat");
+      await mark("settings");
       const settings=await state(env);
-      await telegram(env,"deleteWebhook",{drop_pending_updates:false});
-      await env.DB.prepare("UPDATE telegram_poll SET ready=1 WHERE id=1 AND lease_until=?").bind(lease).run();
+      await mark("sendMenu");
       await telegram(env,"sendMessage",{chat_id:env.OWNER_ID,...menu(settings)});
+      await env.DB.prepare("UPDATE telegram_poll SET ready=1 WHERE id=1 AND lease_until=?").bind(lease).run();
       console.log("AC: polling activated and menu sent");
     }
     const offset=now-p.last_update>518400?0:p.next_offset;
+    await mark("getUpdates");
     const updates=await telegram(env,"getUpdates",{offset,limit:3,timeout:0,allowed_updates:["message","callback_query"]});
     if(!Array.isArray(updates)) throw new Error("Invalid updates");
     for(const u of updates.sort((a,b)=>a.update_id-b.update_id)) {
@@ -131,7 +145,12 @@ async function pollTelegram(env) {
       if(u.message && now-Number(u.message.date||0)>600) continue;
       try { await handle(env,u); } catch { console.error("AC: polled command failed"); }
     }
+    await mark("getUpdates","ok");
     console.log("AC: polling completed");
+  } catch(err) {
+    const msg=String(err?.message||"");
+    const safe=/^telegram_http_(?:[45][0-9]{2}|unknown)$/.test(msg)?msg:msg==="Wrong bot"?"wrong_bot":msg==="Wrong chat"?"wrong_chat":"request_or_runtime_failed";
+    await mark(stage,safe);
   } finally {
     await env.DB.prepare("UPDATE telegram_poll SET lease_until=0 WHERE id=1 AND lease_until=?").bind(lease).run();
   }
@@ -140,7 +159,7 @@ async function pollTelegram(env) {
 export default {
   async fetch(request,env) {
     const url=new URL(request.url);
-    if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.3 polling)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
+    if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.4 polling)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
     if(request.method==="GET"&&url.pathname==="/diagnostic") {
       const headers={"Cache-Control":"no-store","X-Auto-Collect":"v2.2"};
       if(!env.WEBHOOK_SECRET||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET) return new Response("Forbidden",{status:403,headers});
