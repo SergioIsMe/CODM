@@ -6,40 +6,81 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: auto-collect-connect
+  cancel-in-progress: false
 jobs:
-  migrate:
+  connect:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 3
     steps:
-      - name: Disable legacy webhook and verify polling readiness
+      - name: Verify fast mode before switching
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
         run: |
           python3 - <<'PY'
-          import json,os,re,sys,urllib.request
+          import hashlib,json,os,re,sys,time,urllib.request,urllib.error
+          base='https://auto-collect-controller.simuninsergej815.workers.dev'
+          target=base+'/telegram'
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self,*args,**kwargs):
                   return None
           opener=urllib.request.build_opener(NoRedirect())
+          def post(url,data,extra=None):
+              req=urllib.request.Request(url,data=json.dumps(data).encode(),headers={'Content-Type':'application/json',**(extra or {})},method='POST')
+              with opener.open(req,timeout=12) as r:
+                  return r.read(65536),r.headers
           try:
-              token=os.environ['TELEGRAM_BOT_TOKEN']
-              if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+',token):
+              token=os.environ['TELEGRAM_BOT_TOKEN'].strip()
+              secret=os.environ['WEBHOOK_SECRET']
+              owner=os.environ['TELEGRAM_CHAT_ID']
+              if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+',token) or not secret or not re.fullmatch(r'[1-9][0-9]*',owner):
                   raise ValueError()
+              key=hashlib.sha256((token+'\n'+secret).encode()).hexdigest()
               def api(method,payload):
-                  req=urllib.request.Request('https://api.telegram.org/bot'+token+'/'+method,data=json.dumps(payload).encode(),headers={'Content-Type':'application/json'},method='POST')
-                  with opener.open(req,timeout=12) as r:
-                      obj=json.load(r)
+                  body,_=post('https://api.telegram.org/bot'+token+'/'+method,payload)
+                  obj=json.loads(body)
                   if obj.get('ok') is not True:
                       raise ValueError()
                   return obj['result']
               if api('getMe',{}).get('username','').lower()!='auto_rewardbot':
                   raise ValueError()
-              if api('getWebhookInfo',{}).get('url'):
-                  api('deleteWebhook',{'drop_pending_updates':False})
-              if api('getWebhookInfo',{}).get('url'):
-                  raise ValueError()
-              print('Legacy webhook removed. Pending updates preserved. Polling mode is available; Cloudflare execution is not yet verified.')
+              old=api('getWebhookInfo',{}).get('url')
+              if old and old!=target:
+                  print('::warning::An unrelated webhook is active; left untouched.')
+                  sys.exit(0)
+              ready=False
+              for attempt in range(6):
+                  try:
+                      body,h=post(target,{'probe':True,'owner':owner},{'X-Telegram-Bot-Api-Secret-Token':key})
+                      ready=body==b'AC-WEBHOOK-READY' and h.get('X-Auto-Collect')=='v2.7'
+                      if ready:
+                          break
+                  except urllib.error.HTTPError as e:
+                      print('Fast mode probe HTTP '+str(e.code))
+                  except Exception:
+                      print('Fast mode probe did not return expected response.')
+                  if attempt<5:
+                      time.sleep(8)
+              if not ready:
+                  print('::warning::Fast mode endpoint not verified. Existing polling mode left unchanged.')
+                  sys.exit(0)
+              try:
+                  api('setWebhook',{'url':target,'secret_token':key,'allowed_updates':['message','callback_query'],'max_connections':1,'drop_pending_updates':False})
+                  if api('getWebhookInfo',{}).get('url')!=target:
+                      raise ValueError()
+                  print('Fast webhook registered after successful authenticated probe. Actual Telegram delivery still requires confirmation.')
+              except Exception:
+                  if not old:
+                      try:
+                          if api('getWebhookInfo',{}).get('url')==target:
+                              api('deleteWebhook',{'drop_pending_updates':False})
+                      except Exception:
+                          print('::warning::Webhook rollback could not be confirmed.')
+                  raise
           except Exception:
-              print('::error::Could not verify legacy webhook removal.')
+              print('::error::Fast mode configuration could not be verified.')
               sys.exit(1)
           PY
