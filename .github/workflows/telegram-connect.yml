@@ -1,100 +1,32 @@
 name: Connect Telegram menu
 on:
   workflow_dispatch:
-    inputs:
-      worker_url:
-        description: 'Public HTTPS URL of your auto-collect-controller Worker'
-        required: true
-        type: string
 permissions:
   contents: read
 jobs:
-  connect:
+  check:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
     steps:
-      - name: Register protected Telegram webhook
+      - name: Check polling migration
         env:
-          WORKER_URL: ${{ inputs.worker_url }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
         run: |
           python3 - <<'PY'
-          import json, os, re, sys, urllib.request, urllib.parse, urllib.error
-          class NoRedirect(urllib.request.HTTPRedirectHandler):
-              def redirect_request(self, *args, **kwargs):
-                  return None
-          opener = urllib.request.build_opener(NoRedirect())
+          import json,os,re,sys,urllib.request
           try:
-              token = os.environ['TELEGRAM_BOT_TOKEN']
-              secret = os.environ['WEBHOOK_SECRET']
-              url = urllib.parse.urlsplit(os.environ['WORKER_URL'].strip())
-              if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+', token):
-                  print('::error::TELEGRAM_BOT_TOKEN has invalid format.')
-                  sys.exit(1)
-              if not re.fullmatch(r'[A-Za-z0-9_-]{14,256}', secret):
-                  print('::error::WEBHOOK_SECRET must contain 14 to 256 ASCII letters, digits, underscores or hyphens only.')
-                  sys.exit(1)
-              if (url.scheme != 'https' or not re.fullmatch(r'auto-collect-controller\.[a-z0-9-]+\.workers\.dev', url.netloc)
-                  or url.path not in ('', '/', '/telegram', '/telegram/') or url.query or url.fragment):
+              token=os.environ['TELEGRAM_BOT_TOKEN']
+              if not re.fullmatch(r'[0-9]+:[A-Za-z0-9_-]+',token):
                   raise ValueError()
-              target = 'https://' + url.netloc + '/telegram'
-          except Exception:
-              print('::error::Check Worker URL and both GitHub Secrets; use the same webhook secret as Cloudflare.')
-              sys.exit(1)
-          def api(method, data):
-              req = urllib.request.Request(
-                  'https://api.telegram.org/bot' + token + '/' + method,
-                  data=json.dumps(data).encode(), method='POST',
-                  headers={'Content-Type':'application/json'})
-              with opener.open(req, timeout=15) as response:
-                  obj = json.load(response)
-                  if obj.get('ok') is not True:
-                      raise ValueError()
-                  return obj.get('result')
-          try:
-              info = api('getMe', {})
-              if info.get('username','').lower() != 'auto_rewardbot':
+              req=urllib.request.Request('https://api.telegram.org/bot'+token+'/getWebhookInfo',data=b'{}',headers={'Content-Type':'application/json'})
+              with urllib.request.urlopen(req,timeout=12) as r:
+                  obj=json.load(r)
+              if not obj.get('ok'):
                   raise ValueError()
-              previous = api('getWebhookInfo', {})
-              error = previous.get('last_error_message', '')
-              match = re.search(r'\b(403|404|500|502|503|504)\b', error)
-              if error:
-                  print('Previous Telegram delivery error: HTTP ' + match.group(1) if match else 'Previous Telegram delivery error: other delivery issue.')
-              api('setWebhook', {'url':target, 'secret_token':secret,
-                  'allowed_updates':['message','callback_query'], 'max_connections':1})
-              result = api('getWebhookInfo', {})
-              if result.get('url') != target:
-                  raise ValueError()
-          except Exception:
-              print('::error::Telegram API registration could not be confirmed; check bot token and Worker availability.')
-              sys.exit(1)
-          print('Webhook registered.')
-          try:
-              chat = os.environ.get('TELEGRAM_CHAT_ID', '')
-              if not re.fullmatch(r'[1-9][0-9]*', chat):
-                  print('::error::TELEGRAM_CHAT_ID invalid; check the owner ID.')
+              if obj['result'].get('url'):
+                  print('::warning::Old webhook still registered. Polling Worker removes it on first successful scheduled execution.')
                   sys.exit(1)
-              uid = int(chat)
-              probe = {'message': {'message_id': 1, 'from': {'id': uid}, 'chat': {'id': uid, 'type': 'private'}, 'text': '/start'}}
-              req = urllib.request.Request(target, data=json.dumps(probe).encode(),
-                  headers={'Content-Type':'application/json','X-Telegram-Bot-Api-Secret-Token':secret}, method='POST')
-              with opener.open(req, timeout=20) as response:
-                  print('Worker accepted authenticated menu test: HTTP ' + str(response.status))
-              print('The owner should receive the menu. If absent, verify OWNER_ID in Cloudflare matches TELEGRAM_CHAT_ID.')
-          except urllib.error.HTTPError as err:
-              body = err.read(2048).strip()
-              if err.code == 403 and body == b'Forbidden':
-                  print('::error::Worker rejected webhook authentication: runtime WEBHOOK_SECRET is absent or differs from GitHub.')
-              elif err.code == 403:
-                  print('::error::HTTP 403 from an unexpected responder. Check Cloudflare Access and active Worker deployment.')
-              elif err.code == 500 and body == b'Temporary error':
-                  print('::error::Worker authentication passed but command handling failed. Check runtime D1 binding, OWNER_ID and Telegram bot token.')
-              else:
-                  print('::error::Worker returned HTTP ' + str(err.code) + '. Check active deployment and Worker logs.')
-              sys.exit(1)
+              print('Webhook removed. Telegram is ready for polling. This does not prove menu delivery.')
           except Exception:
-              print('::error::Worker could not be reached for authenticated test.')
+              print('::error::Unable to verify Telegram polling mode.')
               sys.exit(1)
           PY
