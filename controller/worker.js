@@ -1,6 +1,12 @@
 // Auto-Collect Telegram controller. Deploy separately as a Cloudflare Worker.
 const REPO = "SergioIsMe/CODM";
 const TZ = "Europe/Kyiv";
+const WEBHOOK_URL = "https://auto-collect-controller.simuninsergej815.workers.dev/telegram";
+export async function webhookKey(env) {
+  if(!env.WEBHOOK_SECRET||!env.TELEGRAM_BOT_TOKEN) return "";
+  const bytes=new TextEncoder().encode(String(env.TELEGRAM_BOT_TOKEN).trim()+"\n"+String(env.WEBHOOK_SECRET));
+  return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),b=>b.toString(16).padStart(2,"0")).join("");
+}
 const times = ["03:15","06:00","08:30","12:00","18:00","23:00"];
 const kb = (...rows) => ({inline_keyboard: rows});
 const btn = (text, callback_data) => ({text, callback_data});
@@ -58,6 +64,7 @@ async function handle(env, update) {
   const q=update.callback_query, m=q?.message??update.message;
   if(!owner(env,q?.from??m?.from,m?.chat)) { console.log("AC: owner check rejected"); return; }
   console.log("AC: owner check passed");
+  if(q) { try { await telegram(env,"answerCallbackQuery",{callback_query_id:q.id}); } catch { console.log("AC: callback acknowledgement expired or failed"); } }
   let page="main";
   try { await state(env); } catch { console.error("AC: D1 initialization failed"); throw new Error("D1 initialization failed"); }
   console.log("AC: D1 initialization passed");
@@ -70,7 +77,6 @@ async function handle(env, update) {
     } else if(d.startsWith("time:")&&validTime(d.slice(5))) {
       await env.DB.prepare("UPDATE settings SET collect_time=? WHERE id=1").bind(d.slice(5)).run(); page="time";
     }
-    await telegram(env,"answerCallbackQuery",{callback_query_id:q.id});
   } else if(validTime((m.text??"").trim())) {
     await env.DB.prepare("UPDATE settings SET collect_time=? WHERE id=1").bind(m.text.trim()).run();
     page="time";
@@ -121,6 +127,15 @@ async function pollTelegram(env) {
   const lock=await env.DB.prepare("UPDATE telegram_poll SET lease_until=? WHERE id=1 AND lease_until<=?").bind(lease,now).run();
   if(lock.meta.changes!==1) { await mark("lease","busy_or_not_acquired"); return; }
   try {
+    await mark("getWebhookInfo");
+    const hook=await telegram(env,"getWebhookInfo",{});
+    if(hook.url) {
+      if(hook.url!==WEBHOOK_URL) { await mark("webhook","external_webhook_preserved"); return; }
+      if(Number(hook.pending_update_count)>0 && Number(hook.last_error_date)>now-180) {
+        await telegram(env,"deleteWebhook",{drop_pending_updates:false});
+        await mark("webhook","fallback_to_polling");
+      } else { await mark("webhook","active"); return; }
+    }
     const p=await env.DB.prepare("SELECT * FROM telegram_poll WHERE id=1").first();
     if(!p.ready) {
       await mark("getMe");
@@ -177,7 +192,7 @@ async function pollTelegram(env) {
 export default {
   async fetch(request,env) {
     const url=new URL(request.url);
-    if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.6 polling)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
+    if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.7 hybrid)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
     if(request.method==="GET"&&url.pathname==="/diagnostic") {
       const headers={"Cache-Control":"no-store","X-Auto-Collect":"v2.2"};
       if(!env.WEBHOOK_SECRET||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET) return new Response("Forbidden",{status:403,headers});
@@ -187,10 +202,29 @@ export default {
       return Response.json(result,{headers});
     }
     if(request.method!=="POST"||url.pathname!=="/telegram") return new Response("Not found",{status:404});
-    if(!env.WEBHOOK_SECRET||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET) { console.log("AC: webhook authentication rejected"); return new Response("Forbidden",{status:403,headers:{"X-Auto-Collect":"v2.1"}}); }
-    console.log("AC: webhook authentication passed");
-    // Polling is the only command consumer in this version.
-    return new Response("Polling mode",{status:410});
+    const headers={"Cache-Control":"no-store","X-Auto-Collect":"v2.7"};
+    const key=await webhookKey(env);
+    if(!key||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==key) return new Response("Forbidden",{status:403,headers});
+    try {
+      const update=await request.json();
+      if(update.probe===true) {
+        if(String(update.owner)!==String(env.OWNER_ID)) return new Response("Owner mismatch",{status:409,headers});
+        const bot=await telegram(env,"getMe",{});
+        if(bot.username?.toLowerCase()!=="auto_rewardbot"||!(await state(env))) return new Response("Unavailable",{status:503,headers});
+        return new Response("AC-WEBHOOK-READY",{headers});
+      }
+      const q=update.callback_query,m=q?.message??update.message;
+      if(!owner(env,q?.from??m?.from,m?.chat)||!Number.isSafeInteger(update.update_id)) return new Response("OK",{headers});
+      if(update.message&&Math.floor(Date.now()/1000)-Number(m.date||0)>600) return new Response("OK",{headers});
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS webhook_updates (id INTEGER PRIMARY KEY, seen_at INTEGER NOT NULL)").run();
+      const reserved=await env.DB.prepare("INSERT OR IGNORE INTO webhook_updates(id,seen_at) VALUES(?,?)").bind(update.update_id,Math.floor(Date.now()/1000)).run();
+      if(reserved.meta.changes!==1) return new Response("OK",{headers});
+      try { await handle(env,update); }
+      catch { await env.DB.prepare("DELETE FROM webhook_updates WHERE id=?").bind(update.update_id).run(); throw new Error("Handler failed"); }
+      // Keep the deduplication table bounded; Telegram retains updates for at most 24h.
+      await env.DB.prepare("DELETE FROM webhook_updates WHERE seen_at<?").bind(Math.floor(Date.now()/1000)-172800).run();
+      return new Response("OK",{headers});
+    } catch { return new Response("Temporary error",{status:503,headers}); }
   },
   async scheduled(event,env,ctx) {
     if(event.cron==="* * * * *") ctx.waitUntil(pollTelegram(env).catch(()=>console.error("AC: polling tick failed")));
