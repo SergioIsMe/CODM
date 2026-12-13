@@ -138,18 +138,32 @@ async function pollTelegram(env) {
     }
     const offset=now-p.last_update>518400?0:p.next_offset;
     await mark("getUpdates");
-    const updates=await telegram(env,"getUpdates",{offset,limit:3,timeout:0,allowed_updates:["message","callback_query"]});
+    const updates=await telegram(env,"getUpdates",{offset,limit:100,timeout:0,allowed_updates:["message","callback_query"]});
     if(!Array.isArray(updates)) throw new Error("Invalid updates");
+    let cursor=offset, handled=0, errors=0;
+    const reserve=async next=>{
+      const saved=await env.DB.prepare("UPDATE telegram_poll SET next_offset=?,last_update=? WHERE id=1 AND lease_until=?").bind(next,now,lease).run();
+      if(saved.meta.changes!==1) throw new Error("Polling lease lost");
+    };
     for(const u of updates.sort((a,b)=>a.update_id-b.update_id)) {
-      if(!Number.isSafeInteger(u.update_id)||u.update_id<offset) continue;
-      // Reserve before applying changes, so an interrupted tick cannot replay a command.
-      const saved=await env.DB.prepare("UPDATE telegram_poll SET next_offset=?,last_update=? WHERE id=1 AND lease_until=?").bind(u.update_id+1,now,lease).run();
-      if(saved.meta.changes!==1) break;
-      // Ignore stale queued messages from the old failed webhook.
-      if(u.message && now-Number(u.message.date||0)>600) continue;
-      try { await handle(env,u); } catch { console.error("AC: polled command failed"); }
+      if(!Number.isSafeInteger(u.update_id)||u.update_id<cursor) continue;
+      const q=u.callback_query, m=q?.message??u.message;
+      // Skip stale messages and non-owner updates without a database write for every item.
+      if(!owner(env,q?.from??m?.from,m?.chat)||(u.message&&now-Number(u.message.date||0)>600)) {
+        cursor=u.update_id+1; continue;
+      }
+      // Bound work per tick; leave remaining valid updates in Telegram's queue.
+      if(handled>=3) break;
+      cursor=u.update_id+1;
+      await reserve(cursor);
+      handled++;
+      try { await handle(env,u); } catch { errors++; console.error("AC: polled command failed"); }
     }
-    await mark("getUpdates","ok");
+    if(cursor>offset) await reserve(cursor);
+    // Acknowledge only updates that were reserved or deliberately skipped.
+    // A positive offset confirms earlier IDs; returned newer updates stay queued.
+    if(cursor>offset) await telegram(env,"getUpdates",{offset:cursor,limit:1,timeout:0,allowed_updates:["message","callback_query"]});
+    await mark("getUpdates",errors?"command_failed":"ok");
     console.log("AC: polling completed");
   } catch(err) {
     const msg=String(err?.message||"");
@@ -163,7 +177,7 @@ async function pollTelegram(env) {
 export default {
   async fetch(request,env) {
     const url=new URL(request.url);
-    if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.5 polling)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
+    if(request.method==="GET"&&url.pathname==="/health") return new Response("Auto-Collect controller online (v2.6 polling)",{headers:{"Cache-Control":"no-store","Content-Type":"text/plain; charset=utf-8"}});
     if(request.method==="GET"&&url.pathname==="/diagnostic") {
       const headers={"Cache-Control":"no-store","X-Auto-Collect":"v2.2"};
       if(!env.WEBHOOK_SECRET||request.headers.get("X-Telegram-Bot-Api-Secret-Token")!==env.WEBHOOK_SECRET) return new Response("Forbidden",{status:403,headers});
