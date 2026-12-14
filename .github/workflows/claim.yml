@@ -11,7 +11,7 @@ on:
         type: boolean
         default: false
       notifications_enabled:
-        description: 'Send result to Telegram'
+        description: 'Send daily gift reminder to Telegram'
         type: boolean
         default: true
       controller_dispatch:
@@ -38,82 +38,10 @@ jobs:
         run: bun test
       - name: Test Telegram report formatting
         run: python3 -m unittest discover -s controller -p 'test_notify.py'
-  claim:
-    needs: test
-    if: ${{ vars.CODM_AUTOMATION_ALLOWED == 'true' && github.event_name != 'push' && !inputs.telegram_test && (github.event_name != 'schedule' || vars.AUTO_COLLECT_CONTROLLER != 'true') && (!inputs.controller_dispatch || vars.AUTO_COLLECT_CONTROLLER == 'true') }}
-    outputs:
-      reward_status: ${{ steps.reward.outputs.status }}
-      reward_name: ${{ steps.reward.outputs.reward_name }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: '1.3.5'
-      - name: Claim authorized daily reward
-        id: reward
-        shell: bash
-        env:
-          CODM_AUTOMATION_ALLOWED: ${{ vars.CODM_AUTOMATION_ALLOWED }}
-          CODM_USERNAME: ${{ secrets.CODM_USERNAME }}
-          CODM_COUNTRY: ${{ secrets.CODM_COUNTRY }}
-          CODM_REGION: ${{ secrets.CODM_REGION }}
-        run: |
-          set -eu
-          if [[ -z "$CODM_USERNAME" || ! "$CODM_COUNTRY" =~ ^[A-Z]{2}$ || ! "$CODM_REGION" =~ ^(sa|sg|us|eu|me|la|af)$ ]]; then
-            echo "::error::Missing or invalid account configuration."
-            exit 1
-          fi
-          result="$(mktemp)"
-          trap 'rm -f "$result"' EXIT
-          rc=0
-          bun run index.ts "$CODM_USERNAME" --country "$CODM_COUNTRY" --region "$CODM_REGION" --json >"$result" 2>/dev/null || rc=$?
-          python3 - "$result" "$rc" <<'PY'
-          import json, sys, os, unicodedata
-          rc = int(sys.argv[2])
-          try:
-              with open(sys.argv[1]) as f:
-                  data = json.load(f)
-              claims = data.get('claims', [])
-              if rc == 0 and len(claims) == 1 and claims[0].get('ok') is True and claims[0].get('result_code') == 0:
-                  status = 'claimed'
-                  message = 'Store reports one reward claimed. Delivery must be verified separately.'
-              elif rc == 0 and len(claims) == 1 and claims[0].get('result_code') == 1201:
-                  status = 'already'
-                  message = 'Reward already claimed.'
-              elif rc == 2 and data.get('step') == 'select':
-                  status = 'unavailable'
-                  message = 'No eligible daily reward found.'
-              else:
-                  raise ValueError('Unconfirmed result')
-          except Exception:
-              print('::error::Store request failed or result is unconfirmed. Disable the workflow and review manually.')
-              sys.exit(1)
-          reward_name = ''
-          if status == 'claimed':
-              reward_name = claims[0].get('name', '')
-              if not isinstance(reward_name, str):
-                  reward_name = ''
-              reward_name = ''.join(c for c in reward_name if not unicodedata.category(c).startswith('C'))
-              reward_name = ' '.join(reward_name.split())[:100]
-              # Only known generic reward labels enter public workflow outputs.
-              label = reward_name.casefold()
-              reward_name = next((r + ' Secret Cache' for r in ['Epic', 'Legendary', 'Mythic'] if r.casefold() in label and 'cache' in label), 'Daily Gift')
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-              f.write('status=' + status + '\n')
-              f.write('reward_name=' + reward_name + '\n')
-          print(message)
-          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
-              f.write('## Daily reward status\n\n' + message + '\n')
-          PY
-
   notify:
     name: Telegram notification
-    needs: [test, claim]
-    if: ${{ always() && !cancelled() && github.event_name != 'push' && (inputs.telegram_test || (vars.CODM_AUTOMATION_ALLOWED == 'true' && (github.event_name != 'schedule' || vars.AUTO_COLLECT_CONTROLLER != 'true') && (!inputs.controller_dispatch || vars.AUTO_COLLECT_CONTROLLER == 'true') && (github.event_name != 'workflow_dispatch' || inputs.notifications_enabled))) }}
+    needs: [test]
+    if: ${{ always() && !cancelled() && github.event_name != 'push' && (inputs.telegram_test || ((github.event_name != 'schedule' || vars.AUTO_COLLECT_CONTROLLER != 'true') && (!inputs.controller_dispatch || vars.AUTO_COLLECT_CONTROLLER == 'true') && (github.event_name != 'workflow_dispatch' || inputs.notifications_enabled))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -126,8 +54,9 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TEST_ONLY: ${{ inputs.telegram_test }}
           TEST_RESULT: ${{ needs.test.result }}
-          CLAIM_RESULT: ${{ needs.claim.result }}
-          REWARD_STATUS: ${{ needs.claim.outputs.reward_status }}
-          REWARD_NAME: ${{ needs.claim.outputs.reward_name }}
+          CLAIM_RESULT: 'skipped'
+          REMINDER_ONLY: 'true'
+          REWARD_STATUS: 'unconfirmed'
+          REWARD_NAME: ''
           CODM_EMOJI_ORDER: ${{ vars.CODM_EMOJI_ORDER }}
         run: python3 controller/notify.py
