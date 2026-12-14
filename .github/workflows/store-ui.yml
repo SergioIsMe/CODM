@@ -1,0 +1,33 @@
+name: Inspect public CODM store
+on:
+  push:
+    branches: [master]
+    paths: ['controller/store_ui_diagnostic.py', '.github/workflows/store-ui.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: ${{ vars.CODM_BROWSER_CLAIM_ALLOWED == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install browser
+        run: |
+          python -m pip install 'playwright==1.57.0'
+          python -m playwright install --with-deps chromium
+      - name: Inspect public store
+        run: python controller/store_ui_diagnostic.py
+      - name: Save public screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-store-ui
+          path: store-ui/store-public.png
+          retention-days: 1
+          if-no-files-found: error
