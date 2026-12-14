@@ -28,6 +28,11 @@ SUCCESS = re.compile(r"^(?:gift successfully claimed|daily gift successfully cla
 ALREADY = re.compile(r"^(?:already claimed|daily gift already claimed|you have already claimed (?:this|your daily) gift)$", re.I)
 BLOCKED = re.compile(r"^(?:access denied|access restricted|verify (?:that )?you are human|captcha required|too many requests|please complete (?:the )?captcha)$", re.I)
 
+AGE_QUESTION = re.compile(r"^(?:Are you (?:at least )?18(?: years old)?(?: or older| and above)?|Are you over 18(?: years old)?|Are you 18\+|Have you reached the age of 18|(?:Please )?confirm (?:that )?you are (?:at least )?18(?: years old)?(?: or older)?|Вам (?:уже )?исполнилось 18 лет|Вам есть 18 лет|Вам (?:вже )?виповнилося 18 років)\s*[?.]?$", re.I)
+AGE_YES = re.compile(r"^(?:Yes|Yes,? I am|Yes,? I am (?:at least )?18(?: years old)?(?: or older)?|I am (?:at least )?18(?: years old)?(?: or older)?|Да|Так|Да,? мне есть 18 лет|Так,? мені є 18 років)[.!]?$", re.I)
+AGE_NO = re.compile(r"^(?:No|No,? I am not|No,? I am under 18|Нет|Ні)[.!]?$", re.I)
+AGE_HINT = re.compile(r"(?:age verification|verify your age|confirm your age|are you.{0,35}\b18\b|you must be.{0,25}\b18\b|вам.{0,30}\b18\b)", re.I)
+
 class Stop(Exception):
     pass
 
@@ -49,6 +54,51 @@ def check(page, restrictions, offline=False):
         raise Stop("restricted")
     if visible(page.locator('iframe[title*="challenge" i], iframe[title*="captcha" i], input[name="captcha"]')):
         raise Stop("restricted")
+
+def age_prompt_present(page):
+    if visible(page.get_by_text(AGE_QUESTION)):
+        return True
+    for dialog in visible(page.get_by_role("dialog")):
+        if AGE_HINT.search(dialog.inner_text(timeout=2000)):
+            return True
+    return False
+
+def confirm_adult_prompt(page, restrictions, authorized=False, offline=False):
+    # A truthful answer through the ordinary visible UI, never a cookie or DOM
+    # modification. Only manual runs with an explicit adult attestation opt in.
+    check(page, restrictions, offline)
+    questions = visible(page.get_by_text(AGE_QUESTION))
+    if not age_prompt_present(page):
+        print("Age gate: not detected", flush=True)
+        return False
+    print("Age gate: detected", flush=True)
+    if not authorized:
+        raise Stop("age_confirmation_required")
+    if len(questions) != 1:
+        raise Stop("age_prompt_unrecognized")
+    scope = questions[0]
+    for _ in range(7):
+        if scope.evaluate("e => ['BODY','HTML'].includes(e.tagName)"):
+            break
+        yes = visible(scope.get_by_role("button", name=AGE_YES))
+        no = visible(scope.get_by_role("button", name=AGE_NO))
+        controls = visible(scope.get_by_role("button"))
+        if len(yes) == 1 and len(no) == 1 and len(controls) == 2:
+            if not yes[0].is_enabled() or not no[0].is_enabled():
+                raise Stop("age_prompt_unrecognized")
+            check(page, restrictions, offline)
+            yes[0].click(timeout=4000)
+            for _ in range(12):
+                check(page, restrictions, offline)
+                if not age_prompt_present(page):
+                    print("Age gate: confirmed via visible affirmative button", flush=True)
+                    return True
+                page.wait_for_timeout(250)
+            raise Stop("age_confirmation_unconfirmed")
+        if len(controls) > 2:
+            break
+        scope = scope.locator("..")
+    raise Stop("age_prompt_unrecognized")
 
 def daily_card(page):
     label = exactly(page.get_by_text("DAILY GIFT", exact=True))
@@ -415,6 +465,8 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
     if confirmation_mode not in ("enter", "click_heading", "blur") or (confirmation_mode == "click_heading" and not account_only) or (not offline and not account_only and confirmation_mode != "blur"):
         raise Stop("confirmation_mode_invalid")
     check(page, restrictions, offline)
+    if age_prompt_present(page):
+        raise Stop("age_confirmation_required")
     card, reward = daily_card(page)
     # Fresh contexts cannot infer account-specific eligibility from a public card.
     # Wait for the observed account form to finish rendering, not just the gift.
@@ -466,6 +518,8 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
             break
         page.wait_for_timeout(500)
     check(page, restrictions, offline)
+    if age_prompt_present(page):
+        raise Stop("age_confirmation_required")
     if account_only:
         if observer is not None:
             observer.report(player_id, restrictions)
@@ -502,6 +556,8 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
     # Exactly one user-facing claim interaction. No second confirmation or retry.
     if not offline:
         print("Stage: requesting one free daily gift", flush=True)
+    if age_prompt_present(page):
+        raise Stop("age_confirmation_required")
     button.click(timeout=5000)
     for _ in range(30):
         check(page, restrictions, offline)
@@ -536,10 +592,18 @@ def live(probe=False, account_only=False, input_mode="fill", confirmation_mode="
             response = page.goto(STORE, wait_until="domcontentloaded", timeout=30000)
             if not response or response.status >= 400:
                 raise Stop("restricted" if response and response.status in (401,403,429) else "unconfirmed")
+            page.wait_for_timeout(2500)
+            check(page, restrictions)
+            confirmed_age = confirm_adult_prompt(page, restrictions,
+                authorized=not probe and os.environ.get("CODM_ADULT_CONFIRMED") == "true")
             page.get_by_text("DAILY GIFT",exact=True).first.wait_for(state="visible",timeout=12000)
             check(page, restrictions)
             print("Stage: public store loaded", flush=True)
-            page.wait_for_timeout(2500)
+            if age_prompt_present(page):
+                if confirmed_age:
+                    raise Stop("age_confirmation_unconfirmed")
+                confirm_adult_prompt(page, restrictions,
+                    authorized=not probe and os.environ.get("CODM_ADULT_CONFIRMED") == "true")
             check(page, restrictions)
             print("Stage: UK label visible:", bool(visible(page.get_by_text("United Kingdom", exact=True))), flush=True)
             if not visible(page.get_by_text("United Kingdom", exact=True)):
@@ -759,6 +823,26 @@ def self_test():
             assert collect(page, [], uid, True, account_only=True, confirmation_mode="blur") == ("account_diagnostic_complete","")
             assert not gift_control_diagnostic(page, [], True)["button_enabled"]
             assert not page.locator("#result").inner_text()
+            # Truthful age confirmation is opt-in, exact and never a gift click.
+            gate = '<section role="dialog"><h2>Are you 18 or older?</h2><button onclick="this.parentElement.remove()">Yes</button><button>No</button></section>'
+            page.set_content(gate + template)
+            try:
+                confirm_adult_prompt(page, [], authorized=False, offline=True)
+                raise AssertionError("Age gate accepted without attestation")
+            except Stop as e:
+                assert str(e) == "age_confirmation_required"
+            assert age_prompt_present(page)
+            assert confirm_adult_prompt(page, [], authorized=True, offline=True)
+            assert not age_prompt_present(page)
+            assert not page.locator("#result").inner_text()
+            page.set_content(gate.replace("<button>No</button>", "<button>Buy now</button>"))
+            try:
+                confirm_adult_prompt(page, [], authorized=True, offline=True)
+                raise AssertionError("Ambiguous age gate accepted")
+            except Stop as e:
+                assert str(e) == "age_prompt_unrecognized"
+            page.set_content(template)
+            assert not confirm_adult_prompt(page, [], authorized=True, offline=True)
             print("Offline guarded browser adapter tests passed. No store requests.")
         finally:
             context.close()
