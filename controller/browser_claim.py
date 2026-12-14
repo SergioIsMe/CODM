@@ -86,6 +86,15 @@ def account_scope(page):
     return None, None
 
 def player_field(page):
+    # Observed on the public desktop storefront: id and name are both userid.
+    known = page.locator('input#userid[name="userid"][type="text"]')
+    if known.count():
+        fields = visible(known)
+        if len(fields) != 1 or not fields[0].is_editable():
+            raise Stop("account_form_unverified")
+        if (fields[0].get_attribute("placeholder") or "").strip().lower() != "enter your player id":
+            raise Stop("account_form_unverified")
+        return fields[0]
     field, _ = account_scope(page)
     if field is not None:
         return field
@@ -121,6 +130,14 @@ def collect(page, restrictions, player_id, offline=False):
     check(page, restrictions, offline)
     card, reward = daily_card(page)
     # Fresh contexts cannot infer account-specific eligibility from a public card.
+    # Wait for the observed account form to finish rendering, not just the gift.
+    if not offline:
+        try:
+            page.locator('input#userid[name="userid"][type="text"]').wait_for(state="visible", timeout=12000)
+        except Error:
+            check(page, restrictions, offline)
+            raise Stop("account_form_unverified")
+    check(page, restrictions, offline)
     field = player_field(page)
     # Fresh browser context must not already display a verified profile.
     if profile_visible(page):
@@ -231,6 +248,18 @@ def self_test():
             try:
                 collect(page, [], "TESTPLAYER", True)
                 raise AssertionError("Ambiguous account fields accepted")
+            except Stop as e:
+                assert str(e) == "account_form_unverified"
+            desktop_layout = template.replace(
+                '<label>Player ID<input ',
+                '<label>Account<input id="userid" name="userid" type="text" placeholder="Enter your Player ID" '
+            ).replace('<p id="verified"></p>', '<input type="text" placeholder="Search"><p id="verified"></p>')
+            page.set_content(desktop_layout)
+            assert collect(page, [], "TESTPLAYER", True) == ("claimed","Legendary Secret Cache")
+            page.set_content(desktop_layout.replace('Enter your Player ID', 'Enter payment details'))
+            try:
+                collect(page, [], "TESTPLAYER", True)
+                raise AssertionError("Unexpected account input accepted")
             except Stop as e:
                 assert str(e) == "account_form_unverified"
             print("Offline guarded browser adapter tests passed. No store requests.")
