@@ -170,6 +170,8 @@ class AccountNetworkDiagnostic:
     """Passive observation of ordinary browser requests; no requests of our own."""
     def __init__(self, page):
         self.started = []
+        self.all_request_counts = {"xhr": 0, "fetch": 0, "document": 0, "other": 0}
+        self.other_host_requests = 0
         self.finished = []
         self.failed = []
         self.page = page
@@ -183,6 +185,10 @@ class AccountNetworkDiagnostic:
         return (host == HOST or host == "codashop.com" or host.endswith(".codashop.com")) and request.resource_type in ("xhr", "fetch")
 
     def on_request(self, request):
+        kind = request.resource_type
+        self.all_request_counts[kind if kind in ("xhr", "fetch", "document") else "other"] += 1
+        if kind in ("xhr", "fetch", "document") and not self.relevant(request):
+            self.other_host_requests += 1
         if self.relevant(request):
             self.started.append(request)
 
@@ -236,6 +242,9 @@ class AccountNetworkDiagnostic:
                 facts["profile_and_matching_id"] |= result["profile_shape"] and result["matching_id"]
             except Exception:
                 facts["json_skipped"] += 1
+        for kind, count in self.all_request_counts.items():
+            print("Account network diagnostic: all_" + kind + "=" + str(count), flush=True)
+        print("Account network diagnostic: outside_filter=" + str(self.other_host_requests), flush=True)
         for name, value in facts.items():
             print("Account network diagnostic: " + name + "=" + str(value), flush=True)
 
@@ -262,6 +271,16 @@ def account_diagnostic(page, player_id, stage):
         "visible_alert_count": len(visible(page.get_by_role("alert"))),
         "visible_dialog_count": len(visible(page.get_by_role("dialog"))),
     }
+    if len(fields) == 1:
+        nearby = fields[0].locator("..").locator("..")
+        controls = visible(nearby.locator('button, [role="button"], input[type="submit"], input[type="button"]'))
+        facts["nearby_controls"] = len(controls)
+        facts["nearby_enabled_controls"] = sum(c.is_enabled() for c in controls)
+        facts["nearby_unlabelled_controls"] = sum(
+            not (c.inner_text(timeout=1500).strip() or c.get_attribute("aria-label") or
+                 c.get_attribute("title") or c.get_attribute("value"))
+            for c in controls
+        )
     for label in ("Confirm", "Verify", "Continue", "Submit", "OK", "Log in", "Sign in", "Change", "Edit"):
         facts["button_" + label.lower().replace(" ", "_")] = len(visible(page.get_by_role("button", name=label, exact=True)))
     for name, value in facts.items():
@@ -287,7 +306,19 @@ def enter_player_id(page, field, restrictions, player_id, input_mode, offline=Fa
     if field.input_value() != player_id:
         raise Stop("account_form_unverified")
 
-def collect(page, restrictions, player_id, offline=False, account_only=False, input_mode="fill"):
+def click_account_heading(page, restrictions, offline=False):
+    # Only click the known, non-interactive account heading to move focus.
+    # Never click an unknown control, purchase card, link or challenge.
+    check(page, restrictions, offline)
+    heading = exactly(page.get_by_text(ACCOUNT_HEADING))
+    if not heading.evaluate("""e => !e.closest('button, a, input, label, [role="button"], [role="link"], [contenteditable="true"]')"""):
+        raise Stop("account_heading_not_safe")
+    heading.click(timeout=4000)
+    check(page, restrictions, offline)
+
+def collect(page, restrictions, player_id, offline=False, account_only=False, input_mode="fill", confirmation_mode="enter"):
+    if confirmation_mode not in ("enter", "click_heading") or (confirmation_mode == "click_heading" and not account_only):
+        raise Stop("confirmation_mode_invalid")
     check(page, restrictions, offline)
     card, reward = daily_card(page)
     # Fresh contexts cannot infer account-specific eligibility from a public card.
@@ -310,10 +341,14 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
     if not offline:
         print("Stage: input mode=" + input_mode, flush=True)
         print("Stage: account ID entered (value not logged)", flush=True)
-    # Submit the observed account field by a normal keyboard interaction once.
-    field.press("Enter")
-    if not offline:
-        print("Stage: Enter pressed to confirm account", flush=True)
+    if confirmation_mode == "click_heading":
+        click_account_heading(page, restrictions, offline)
+        if not offline:
+            print("Stage: clicked non-interactive account heading to move focus", flush=True)
+    else:
+        field.press("Enter")
+        if not offline:
+            print("Stage: Enter pressed to confirm account", flush=True)
     profile_confirmed = False
     for _ in range(24):
         check(page, restrictions, offline)
@@ -362,7 +397,7 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
         page.wait_for_timeout(500)
     raise Stop("unconfirmed")
 
-def live(probe=False, account_only=False, input_mode="fill"):
+def live(probe=False, account_only=False, input_mode="fill", confirmation_mode="enter"):
     if os.environ.get("CODM_BROWSER_CLAIM_ALLOWED") != "true" or (not probe and os.environ.get("MANUAL_CLAIM") != "true"):
         raise Stop("authorization_required")
     player_id = os.environ.get("CODM_USERNAME", "").strip()
@@ -412,7 +447,7 @@ def live(probe=False, account_only=False, input_mode="fill"):
             if probe:
                 print("Public probe complete. No account data entered and no gift requested.", flush=True)
                 return "probe_ok", ""
-            return collect(page, restrictions, player_id, account_only=account_only, input_mode=input_mode)
+            return collect(page, restrictions, player_id, account_only=account_only, input_mode=input_mode, confirmation_mode=confirmation_mode)
         finally:
             # Only the public probe runs without any account data. Never publish
             # a screenshot from a real account session or a restricted page.
@@ -540,6 +575,18 @@ def self_test():
             assert json_profile_signals({"data": {"playerId": "TESTPLAYER", "nickname": "Test", "level": 1}, "success": True}, "TESTPLAYER") == {"profile_shape": True, "matching_id": True, "explicit_success": True, "explicit_failure": False}
             assert json_profile_signals({"success": False, "error": "invalid"}, "TESTPLAYER") == {"profile_shape": False, "matching_id": False, "explicit_success": False, "explicit_failure": True}
             assert not json_profile_signals({"playerId": "TESTPLAYER"}, "TESTPLAYER")["profile_shape"]
+            # Click on a non-interactive heading triggers normal blur without claiming.
+            blur_layout = actual_layout.replace("onkeydown=\"if(event.key==='Enter')document.querySelector('#profile').hidden=false\"", "onblur=\"document.querySelector('#profile').hidden=false\"")
+            page.set_content(blur_layout)
+            assert collect(page, [], "TESTPLAYER", True, account_only=True, confirmation_mode="click_heading") == ("account_diagnostic_complete","")
+            assert page.locator("#profile").is_visible()
+            assert not page.locator("#result").inner_text()
+            page.set_content(blur_layout.replace("<h2>ENTER YOUR COD:M ACCOUNT</h2>", "<button>ENTER YOUR COD:M ACCOUNT</button>"))
+            try:
+                click_account_heading(page, [], True)
+                raise AssertionError("Interactive heading accepted")
+            except Stop as e:
+                assert str(e) == "account_heading_not_safe"
             print("Offline guarded browser adapter tests passed. No store requests.")
         finally:
             context.close()
@@ -551,6 +598,7 @@ def main():
     parser.add_argument("--probe", action="store_true")
     parser.add_argument("--account-diagnostic", action="store_true")
     parser.add_argument("--input-mode", choices=("fill", "typing"), default="fill")
+    parser.add_argument("--confirmation-mode", choices=("enter", "click_heading"), default="enter")
     args = parser.parse_args()
     if sum((args.live, args.probe, args.account_diagnostic)) > 1:
         parser.error("Select a single mode")
@@ -559,7 +607,7 @@ def main():
         return 0
     status, reward = "unconfirmed", ""
     try:
-        status, reward = live(probe=args.probe, account_only=args.account_diagnostic, input_mode=args.input_mode)
+        status, reward = live(probe=args.probe, account_only=args.account_diagnostic, input_mode=args.input_mode, confirmation_mode=args.confirmation_mode)
     except Stop as e:
         status = str(e)
     except Exception:
