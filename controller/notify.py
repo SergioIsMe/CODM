@@ -82,6 +82,8 @@ def report(env, stickers):
             text += " " + (tier or "Редкость не определена")
         if stickers and len(ids) != 3:
             text += "\n\nНужно сопоставить ящики по порядку в наборе."
+    elif env.get("REMINDER_ONLY", "").lower() == "true":
+        text += "🎁 Ежедневный подарок\n\nАвтоматическое получение приостановлено: магазин ограничил доступ.\nОткрой официальный магазин и забери подарок вручную.\nПолучение награды ботом не подтверждено."
     elif env.get("CLAIM_RESULT") != "success":
         text += "❌ Сбор не подтверждён.\nНаграда не подтверждена. При необходимости останови автосбор."
     elif env.get("REWARD_STATUS") == "claimed":
@@ -117,6 +119,8 @@ def main():
     stamp = datetime.now(ZoneInfo("Europe/Kyiv")).strftime("%d.%m.%Y %H:%M")
     text += "\n\n🕒 " + stamp + " (Киев)"
     payload = {"chat_id": chat, "text": text, "link_preview_options": {"is_disabled": True}}
+    if os.environ.get("REMINDER_ONLY", "").lower() == "true" and not test and os.environ.get("TEST_RESULT") == "success":
+        payload["reply_markup"] = {"inline_keyboard": [[{"text": "🎁 Открыть магазин CODM", "url": "https://store.callofdutymobile.com/en-gb/codm"}]]}
     if entities:
         payload["entities"] = entities
     try:
