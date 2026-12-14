@@ -36,6 +36,14 @@ jobs:
         env:
           CODM_BROWSER_CLAIM_ALLOWED: ${{ vars.CODM_BROWSER_CLAIM_ALLOWED }}
         run: python controller/browser_claim.py --probe
+      - name: Save public diagnostic screenshot
+        if: ${{ always() && github.event_name == 'push' && vars.CODM_BROWSER_CLAIM_ALLOWED == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: same-browser-public-ui
+          path: store-ui/same-browser.png
+          retention-days: 1
+          if-no-files-found: warn
       - name: Manual authorized browser claim
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.manual_claim && vars.CODM_BROWSER_CLAIM_ALLOWED == 'true' }}
         id: claim
