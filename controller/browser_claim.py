@@ -131,6 +131,114 @@ def profile_visible(page):
         section = section.locator("..")
     return False
 
+def json_profile_signals(payload, player_id):
+    # Inspect only known schema indicators; never return or log actual values.
+    # A profile-shaped object is evidence, not proof of successful validation.
+    signals = {"profile_shape": False, "matching_id": False,
+               "explicit_success": False, "explicit_failure": False}
+    stack = [payload]
+    visited = 0
+    while stack and visited < 4000:
+        item = stack.pop()
+        visited += 1
+        if isinstance(item, list):
+            stack.extend(item[:100])
+        elif isinstance(item, dict):
+            fields = {re.sub(r"[^a-z0-9]", "", str(k).lower()): v
+                      for k, v in list(item.items())[:100]}
+            ids = ("playerid", "userid", "uuid", "openid", "uid")
+            names = ("nickname", "playername", "username", "displayname", "ign")
+            stats = ("level", "playerlevel", "rank", "mprank")
+            has_id = any(isinstance(fields.get(k), (str, int)) and
+                         not isinstance(fields.get(k), bool) for k in ids)
+            has_name = any(isinstance(fields.get(k), str) and bool(fields[k].strip())
+                           for k in names)
+            has_stat = any(isinstance(fields.get(k), (str, int)) and
+                           not isinstance(fields.get(k), bool) for k in stats)
+            signals["profile_shape"] |= has_name and (has_id or has_stat)
+            signals["matching_id"] |= any(
+                isinstance(fields.get(k), (str, int)) and
+                not isinstance(fields.get(k), bool) and str(fields[k]) == player_id
+                for k in ids)
+            for k in ("success", "verified", "valid", "isvalid", "isverified"):
+                signals["explicit_success"] |= fields.get(k) is True
+                signals["explicit_failure"] |= fields.get(k) is False
+            stack.extend(list(fields.values()))
+    return signals
+
+class AccountNetworkDiagnostic:
+    """Passive observation of ordinary browser requests; no requests of our own."""
+    def __init__(self, page):
+        self.started = []
+        self.finished = []
+        self.failed = []
+        self.page = page
+        page.on("request", self.on_request)
+        page.on("requestfinished", self.on_finished)
+        page.on("requestfailed", self.on_failed)
+
+    @staticmethod
+    def relevant(request):
+        host = urlsplit(request.url).hostname or ""
+        return (host == HOST or host == "codashop.com" or host.endswith(".codashop.com")) and request.resource_type in ("xhr", "fetch")
+
+    def on_request(self, request):
+        if self.relevant(request):
+            self.started.append(request)
+
+    def on_finished(self, request):
+        if request in self.started:
+            self.finished.append(request)
+
+    def on_failed(self, request):
+        if request in self.started:
+            self.failed.append(request)
+
+    def report(self, player_id, restrictions):
+        # No URLs, headers, identifiers, cookies, body text or arbitrary keys
+        # are written to the public workflow log. Never inspect restricted bodies.
+        if restrictions:
+            raise Stop("restricted")
+        facts = {"requests": len(self.started), "finished": len(self.finished),
+                 "failed": len(self.failed), "http_2xx": 0, "http_3xx": 0,
+                 "http_4xx": 0, "http_5xx": 0, "json_inspected": 0,
+                 "json_skipped": 0, "profile_shape": False,
+                 "matching_id": False, "profile_and_matching_id": False,
+                 "explicit_success": False, "explicit_failure": False}
+        for request in self.finished[:40]:
+            response = request.response()
+            if not response:
+                continue
+            status = response.status
+            if status in (401, 403, 429):
+                raise Stop("restricted")
+            bucket = "http_" + str(status // 100) + "xx"
+            if bucket in facts:
+                facts[bucket] += 1
+            if not (200 <= status < 300):
+                continue
+            try:
+                if "json" not in response.headers.get("content-type", "").lower():
+                    continue
+                length = response.headers.get("content-length")
+                if length and int(length) > 1000000:
+                    facts["json_skipped"] += 1
+                    continue
+                raw = response.body()
+                if len(raw) > 1000000:
+                    facts["json_skipped"] += 1
+                    continue
+                import json
+                result = json_profile_signals(json.loads(raw), player_id)
+                facts["json_inspected"] += 1
+                for key, value in result.items():
+                    facts[key] |= value
+                facts["profile_and_matching_id"] |= result["profile_shape"] and result["matching_id"]
+            except Exception:
+                facts["json_skipped"] += 1
+        for name, value in facts.items():
+            print("Account network diagnostic: " + name + "=" + str(value), flush=True)
+
 def account_diagnostic(page, player_id, stage):
     # Only fixed labels, counts and booleans leave the browser. Never print text,
     # input values, profile identifiers, network bodies or account screenshots.
@@ -197,6 +305,7 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
         raise Stop("account_confirmation_unverified")
     if account_only:
         account_diagnostic(page, player_id, "before")
+    observer = AccountNetworkDiagnostic(page) if account_only and not offline else None
     enter_player_id(page, field, restrictions, player_id, input_mode, offline)
     if not offline:
         print("Stage: input mode=" + input_mode, flush=True)
@@ -219,6 +328,8 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
         page.wait_for_timeout(500)
     check(page, restrictions, offline)
     if account_only:
+        if observer is not None:
+            observer.report(player_id, restrictions)
         account_diagnostic(page, player_id, "after")
         print("Account diagnostic: existing profile check passed=" + str(profile_confirmed), flush=True)
         print("Account diagnostic complete. No gift requested.", flush=True)
@@ -426,6 +537,9 @@ def self_test():
             page.evaluate("window.keys=0")
             enter_player_id(page, player_field(page), [], "TESTPLAYER", "fill", True)
             assert page.evaluate("window.keys") == 0
+            assert json_profile_signals({"data": {"playerId": "TESTPLAYER", "nickname": "Test", "level": 1}, "success": True}, "TESTPLAYER") == {"profile_shape": True, "matching_id": True, "explicit_success": True, "explicit_failure": False}
+            assert json_profile_signals({"success": False, "error": "invalid"}, "TESTPLAYER") == {"profile_shape": False, "matching_id": False, "explicit_success": False, "explicit_failure": True}
+            assert not json_profile_signals({"playerId": "TESTPLAYER"}, "TESTPLAYER")["profile_shape"]
             print("Offline guarded browser adapter tests passed. No store requests.")
         finally:
             context.close()
