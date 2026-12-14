@@ -9,6 +9,10 @@ on:
         description: 'Manually request one free daily gift (operator authorization required)'
         type: boolean
         default: false
+      account_diagnostic:
+        description: 'Check account confirmation only (no gift request)'
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -44,8 +48,16 @@ jobs:
           path: store-ui/same-browser.png
           retention-days: 1
           if-no-files-found: warn
+      - name: Account confirmation diagnostic (no gift request)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.account_diagnostic && vars.CODM_BROWSER_CLAIM_ALLOWED == 'true' }}
+        env:
+          CODM_BROWSER_CLAIM_ALLOWED: ${{ vars.CODM_BROWSER_CLAIM_ALLOWED }}
+          MANUAL_CLAIM: 'true'
+          CODM_USERNAME: ${{ secrets.CODM_USERNAME }}
+          CODM_COUNTRY: ${{ secrets.CODM_COUNTRY }}
+        run: python controller/browser_claim.py --account-diagnostic
       - name: Manual authorized browser claim
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.manual_claim && vars.CODM_BROWSER_CLAIM_ALLOWED == 'true' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.manual_claim && !inputs.account_diagnostic && vars.CODM_BROWSER_CLAIM_ALLOWED == 'true' }}
         id: claim
         env:
           CODM_BROWSER_CLAIM_ALLOWED: ${{ vars.CODM_BROWSER_CLAIM_ALLOWED }}
