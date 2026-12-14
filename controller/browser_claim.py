@@ -131,8 +131,8 @@ def profile_visible(page):
         section = section.locator("..")
     return False
 
-def masked_profile_matches(page, player_id):
-    """Compare only a visible masked Player ID in the account section."""
+def account_profile_present(page):
+    """Require a single visible profile card. Its masked Player ID is not the UID."""
     field, section = account_scope(page)
     if field is None or section is None:
         return False
@@ -149,8 +149,7 @@ def masked_profile_matches(page, player_id):
         if PROFILE_LEVEL.search(body) and PROFILE_RANK.search(body):
             masks = re.findall(r"\bPlayer ID\s*:\s*\*{2,}([A-Za-z0-9_-]+)\b", body, re.I)
             if len(masks) == 1:
-                suffix = masks[0]
-                return len(suffix) >= 3 and len(suffix) < len(player_id) and player_id.endswith(suffix)
+                return True
             if len(masks) > 1:
                 return False
         section = section.locator("..")
@@ -165,7 +164,12 @@ def account_identity_facts(page, player_id):
         except Stop:
             fields = []
     return {
-        "masked_profile_matches": masked_profile_matches(page, player_id),
+        "account_profile_present": account_profile_present(page),
+        "configured_uid_format_valid": bool(re.fullmatch(r"[0-9]{19,20}", player_id)),
+        "configured_uid_length": len(player_id),
+        "field_min_length": fields[0].evaluate("e => e.minLength") if len(fields) == 1 else -1,
+        "field_max_length": fields[0].evaluate("e => e.maxLength") if len(fields) == 1 else -1,
+        "field_aria_invalid": len(fields) == 1 and fields[0].get_attribute("aria-invalid") == "true",
         "field_value_matches": len(fields) == 1 and fields[0].input_value() == player_id,
         "native_field_valid": len(fields) == 1 and fields[0].evaluate("e => e.validity.valid"),
         "native_min_length_present": len(fields) == 1 and fields[0].evaluate("e => e.minLength > 0"),
@@ -174,9 +178,9 @@ def account_identity_facts(page, player_id):
 
 def require_account_identity(page, player_id):
     facts = account_identity_facts(page, player_id)
-    if not facts["native_field_valid"] or not facts["configured_value_meets_min_length"]:
+    if not facts["configured_uid_format_valid"] or not facts["native_field_valid"] or not facts["configured_value_meets_min_length"] or facts["field_aria_invalid"]:
         raise Stop("account_input_invalid")
-    if not facts["masked_profile_matches"] or not facts["field_value_matches"]:
+    if not facts["account_profile_present"] or not facts["field_value_matches"]:
         raise Stop("account_identity_unconfirmed")
 
 def json_profile_signals(payload, player_id):
@@ -391,6 +395,8 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
         raise Stop("account_confirmation_unverified")
     if account_only:
         account_diagnostic(page, player_id, "before")
+        for key, value in account_identity_facts(page, player_id).items():
+            print("Account identity before: " + key + "=" + str(value), flush=True)
     observer = AccountNetworkDiagnostic(page) if account_only and not offline else None
     enter_player_id(page, field, restrictions, player_id, input_mode, offline)
     if not offline:
@@ -472,8 +478,10 @@ def live(probe=False, account_only=False, input_mode="fill", confirmation_mode="
     if os.environ.get("CODM_BROWSER_CLAIM_ALLOWED") != "true" or (not probe and os.environ.get("MANUAL_CLAIM") != "true"):
         raise Stop("authorization_required")
     player_id = os.environ.get("CODM_USERNAME", "").strip()
-    if not probe and not re.fullmatch(r"[A-Za-z0-9_-]{4,100}", player_id):
-        raise Stop("account_configuration_invalid")
+    if not probe:
+        print("Configured UID length: " + str(len(player_id)), flush=True)
+        if not re.fullmatch(r"[0-9]{19,20}", player_id):
+            raise Stop("account_configuration_invalid")
     if not probe and os.environ.get("CODM_COUNTRY") != "GB":
         raise Stop("country_configuration_invalid")
     with sync_playwright() as p:
@@ -663,23 +671,41 @@ def self_test():
             assert collect(page, [], "TESTPLAYER", True, account_only=True, confirmation_mode="blur") == ("account_diagnostic_complete","")
             assert page.locator("#profile").is_visible()
             assert not page.locator("#result").inner_text()
-            # A visible profile alone is insufficient. Verify its masked suffix and
-            # the browser's own validation state before clicking the free gift.
-            page.set_content(blur_layout)
-            try:
-                collect(page, [], "TESTPLAYER", True, confirmation_mode="blur")
-                raise AssertionError("Wrong profile accepted")
-            except Stop as e:
-                assert str(e) == "account_identity_unconfirmed"
+            # The masked Player ID is a different identifier from the numeric UID.
+            uid = "1234567890123456789"
+            uid_layout = blur_layout.replace("***ABC", "***UQ4")
+            page.set_content(uid_layout)
+            assert collect(page, [], uid, True, confirmation_mode="blur") == ("claimed","Legendary Secret Cache")
+            page.set_content(uid_layout)
+            assert collect(page, [], uid, True, account_only=True, confirmation_mode="blur") == ("account_diagnostic_complete","")
             assert not page.locator("#result").inner_text()
-            matching_layout = blur_layout.replace("***ABC", "***YER")
-            page.set_content(matching_layout)
-            assert collect(page, [], "TESTPLAYER", True, confirmation_mode="blur") == ("claimed","Legendary Secret Cache")
-            invalid_layout = matching_layout.replace('<input type="text" onblur=', '<input type="text" minlength="30" onblur=')
+            # Missing, stale or invalid profile/input states cannot claim.
+            page.set_content(uid_layout.replace("onblur=", "onkeydown="))
+            try:
+                collect(page, [], uid, True, confirmation_mode="blur")
+                raise AssertionError("Pre-existing or unverified profile accepted")
+            except Stop as e:
+                assert str(e) in ("account_confirmation_unverified", "account_identity_unconfirmed")
+            assert not page.locator("#result").inner_text()
+            page.set_content(uid_layout.replace(' hidden>Test Player', '>Test Player'))
+            try:
+                collect(page, [], uid, True, confirmation_mode="blur")
+                raise AssertionError("Stale profile accepted")
+            except Stop as e:
+                assert str(e) == "account_confirmation_unverified"
+            assert not page.locator("#result").inner_text()
+            invalid_layout = uid_layout.replace('<input type="text" onblur=', '<input type="text" minlength="30" onblur=')
             page.set_content(invalid_layout)
             try:
-                collect(page, [], "TESTPLAYER", True, confirmation_mode="blur")
+                collect(page, [], uid, True, confirmation_mode="blur")
                 raise AssertionError("Invalid account input accepted")
+            except Stop as e:
+                assert str(e) == "account_input_invalid"
+            assert not page.locator("#result").inner_text()
+            page.set_content(uid_layout)
+            try:
+                collect(page, [], "TESTPLAYER", True, confirmation_mode="blur")
+                raise AssertionError("Non-numeric UID accepted")
             except Stop as e:
                 assert str(e) == "account_input_invalid"
             assert not page.locator("#result").inner_text()
