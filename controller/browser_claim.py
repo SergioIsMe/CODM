@@ -13,6 +13,11 @@ from playwright.sync_api import sync_playwright, Error
 STORE = "https://store.callofdutymobile.com/en-gb/codm"
 HOST = "store.callofdutymobile.com"
 PLAYER_LABEL = re.compile(r"^(?:enter (?:your )?)?(?:call of duty(?:: mobile)? )?player id$", re.I)
+ACCOUNT_HEADING = re.compile(r"^ENTER YOUR COD:M ACCOUNT$", re.I)
+ACCOUNT_INPUT = 'input:not([type]), input[type="text"], input[type="tel"], input[type="number"], input[type="search"]'
+MASKED_ID = re.compile(r"\bPlayer ID\s*:\s*\*{2,}[A-Za-z0-9_-]+", re.I)
+PROFILE_LEVEL = re.compile(r"\bLevel\s+\d+\b", re.I)
+PROFILE_RANK = re.compile(r"\bMP\s+Rank\s*:", re.I)
 REWARD = re.compile(r"\b(?:\d+\s*[x×]\s*)?(Epic|Legendary|Mythic) Secret Cache\b", re.I)
 LIMIT = re.compile(r"^Limit:\s*1\s*/\s*day$", re.I)
 PRICE = re.compile(r"[£€$]\s*\d|\b(?:buy now|checkout|payment method|cod points|CP)\b", re.I)
@@ -61,7 +66,29 @@ def daily_card(page):
             return card, tiers[0].title() + " Secret Cache"
     raise Stop("unconfirmed")
 
+def editable_inputs(scope):
+    return [f for f in visible(scope.locator(ACCOUNT_INPUT)) if f.is_editable()]
+
+def account_scope(page):
+    headings = visible(page.get_by_text(ACCOUNT_HEADING))
+    if len(headings) != 1:
+        return None, None
+    section = headings[0]
+    for _ in range(6):
+        section = section.locator("..")
+        if section.evaluate("(e) => ['BODY','HTML'].includes(e.tagName)"):
+            break
+        fields = editable_inputs(section)
+        if len(fields) > 1:
+            raise Stop("account_form_unverified")
+        if len(fields) == 1:
+            return fields[0], section
+    return None, None
+
 def player_field(page):
+    field, _ = account_scope(page)
+    if field is not None:
+        return field
     fields = visible(page.get_by_role("textbox", name=PLAYER_LABEL))
     if not fields:
         fields = visible(page.get_by_placeholder(PLAYER_LABEL))
@@ -71,22 +98,44 @@ def player_field(page):
         raise Stop("account_form_unverified")
     return fields[0]
 
+def profile_visible(page):
+    field, section = account_scope(page)
+    if field is None:
+        return bool(visible(page.get_by_text(VERIFIED)))
+    for _ in range(5):
+        if section.evaluate("(e) => ['BODY','HTML'].includes(e.tagName)"):
+            break
+        if len(editable_inputs(section)) != 1:
+            break
+        if len(visible(section.get_by_text(ACCOUNT_HEADING))) != 1:
+            break
+        if visible(section.get_by_text("CHOOSE A PRODUCT", exact=True)):
+            break
+        text = section.inner_text(timeout=2000)
+        if MASKED_ID.search(text) and PROFILE_LEVEL.search(text) and PROFILE_RANK.search(text):
+            return True
+        section = section.locator("..")
+    return False
+
 def collect(page, restrictions, player_id, offline=False):
     check(page, restrictions, offline)
     card, reward = daily_card(page)
     # Fresh contexts cannot infer account-specific eligibility from a public card.
     field = player_field(page)
+    # Fresh browser context must not already display a verified profile.
+    if profile_visible(page):
+        raise Stop("account_confirmation_unverified")
     field.fill(player_id)
     field.press("Tab")
-    # Never guess at account confirmation, click generic login/continue buttons,
-    # or follow an unverified flow. A different UI needs an approved adapter.
-    try:
-        page.get_by_text(VERIFIED).first.wait_for(state="visible", timeout=10000)
-    except Error:
+    for _ in range(24):
         check(page, restrictions, offline)
+        if profile_visible(page):
+            break
+        page.wait_for_timeout(500)
+    else:
         raise Stop("account_confirmation_unverified")
     check(page, restrictions, offline)
-    if field.input_value() != player_id:
+    if player_field(page).input_value() != player_id:
         raise Stop("account_confirmation_unverified")
     card, reward = daily_card(page)
     if visible(card.get_by_text(ALREADY)):
@@ -167,6 +216,21 @@ def self_test():
             try:
                 collect(page, [], "TESTPLAYER", True)
                 raise AssertionError("Unknown account form accepted")
+            except Stop as e:
+                assert str(e) == "account_form_unverified"
+            # Match the actual visible storefront account layout, using only synthetic identifiers.
+            actual_layout = template.replace(
+                """<label>Player ID<input onblur="document.querySelector('#verified').textContent='Player ID verified'"></label>
+        <p id="verified"></p>""",
+                """<section><h2>ENTER YOUR COD:M ACCOUNT</h2><div><input type="text" onblur="document.querySelector('#profile').hidden=false"></div>
+                <div id="profile" hidden>Test Player (Player ID:***ABC)<br>Level 308 MP Rank: Grand Master II</div></section>"""
+            )
+            page.set_content(actual_layout)
+            assert collect(page, [], "TESTPLAYER", True) == ("claimed","Legendary Secret Cache")
+            page.set_content(actual_layout.replace('<div><input type="text"', '<div><input><input type="text"'))
+            try:
+                collect(page, [], "TESTPLAYER", True)
+                raise AssertionError("Ambiguous account fields accepted")
             except Stop as e:
                 assert str(e) == "account_form_unverified"
             print("Offline guarded browser adapter tests passed. No store requests.")
