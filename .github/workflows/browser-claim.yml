@@ -73,7 +73,7 @@ jobs:
           CODM_USERNAME: ${{ secrets.CODM_USERNAME }}
           CODM_COUNTRY: ${{ secrets.CODM_COUNTRY }}
           INPUT_MODE: ${{ inputs.input_mode }}
-        run: python controller/browser_claim.py --live --input-mode "$INPUT_MODE"
+        run: python controller/browser_claim.py --live --input-mode "$INPUT_MODE" --confirmation-mode blur
       - name: Send private result
         if: ${{ always() && !cancelled() && steps.claim.outcome != 'skipped' && steps.claim.outcome != '' }}
         env:
