@@ -13,6 +13,10 @@ on:
         description: 'Check account confirmation only (no gift request)'
         type: boolean
         default: false
+      adult_confirmed:
+        description: 'I am at least 18 and authorize truthful confirmation in the store'
+        type: boolean
+        default: false
       input_mode:
         description: 'Player ID entry: fill (paste-like) or typing (key events)'
         type: choice
@@ -63,6 +67,7 @@ jobs:
           CODM_USERNAME: ${{ secrets.CODM_USERNAME }}
           CODM_COUNTRY: ${{ secrets.CODM_COUNTRY }}
           INPUT_MODE: ${{ inputs.input_mode }}
+          CODM_ADULT_CONFIRMED: ${{ inputs.adult_confirmed }}
         run: python controller/browser_claim.py --account-diagnostic --input-mode "$INPUT_MODE" --confirmation-mode blur
       - name: Manual authorized browser claim
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.manual_claim && !inputs.account_diagnostic && vars.CODM_BROWSER_CLAIM_ALLOWED == 'true' }}
@@ -73,6 +78,7 @@ jobs:
           CODM_USERNAME: ${{ secrets.CODM_USERNAME }}
           CODM_COUNTRY: ${{ secrets.CODM_COUNTRY }}
           INPUT_MODE: ${{ inputs.input_mode }}
+          CODM_ADULT_CONFIRMED: ${{ inputs.adult_confirmed }}
         run: python controller/browser_claim.py --live --input-mode "$INPUT_MODE" --confirmation-mode blur
       - name: Send private result
         if: ${{ always() && !cancelled() && steps.claim.outcome != 'skipped' && steps.claim.outcome != '' }}
