@@ -7,6 +7,7 @@ import argparse
 import os
 import re
 from urllib.parse import urlsplit
+from pathlib import Path
 
 from playwright.sync_api import sync_playwright, Error
 
@@ -233,6 +234,21 @@ def live(probe=False):
                 return "probe_ok", ""
             return collect(page, restrictions, player_id)
         finally:
+            # Only the public probe runs without any account data. Never publish
+            # a screenshot from a real account session or a restricted page.
+            if probe and not restrictions:
+                try:
+                    check(page, restrictions)
+                    print("Public diagnostic: frames:", len(page.frames), flush=True)
+                    for label in ("ENTER YOUR COD:M ACCOUNT", "Player ID", "United Kingdom", "Log in", "Sign in", "DAILY GIFT", "Accept all", "Accept cookies", "Select your region"):
+                        print("Public label:", label, len(visible(page.get_by_text(label, exact=True))), flush=True)
+                    for i, field in enumerate(visible(page.locator("input, textarea, [contenteditable=true]"))[:20]):
+                        print("Public field:", i, "userid id:", field.get_attribute("id") == "userid", "userid name:", field.get_attribute("name") == "userid", "expected placeholder:", (field.get_attribute("placeholder") or "").strip().lower() == "enter your player id", "editable:", field.is_editable(), flush=True)
+                    Path("store-ui").mkdir(exist_ok=True)
+                    page.screenshot(path="store-ui/same-browser.png", full_page=True, mask=[page.locator("input, textarea, [contenteditable=true], iframe")], timeout=15000)
+                    print("Public diagnostic screenshot saved.", flush=True)
+                except (Error, Stop):
+                    print("Screenshot unavailable; no retry.", flush=True)
             context.close()
             browser.close()
 
