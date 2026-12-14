@@ -131,7 +131,35 @@ def profile_visible(page):
         section = section.locator("..")
     return False
 
-def collect(page, restrictions, player_id, offline=False):
+def account_diagnostic(page, player_id, stage):
+    # Only fixed labels, counts and booleans leave the browser. Never print text,
+    # input values, profile identifiers, network bodies or account screenshots.
+    body = page.locator("body").inner_text(timeout=3000)
+    fields = visible(page.locator(KNOWN_PLAYER))
+    facts = {
+        "player_field_count": len(fields),
+        "field_matches_input": len(fields) == 1 and fields[0].input_value() == player_id,
+        "field_empty": len(fields) == 1 and not fields[0].input_value(),
+        "field_editable": len(fields) == 1 and fields[0].is_editable(),
+        "field_invalid": len(fields) == 1 and fields[0].get_attribute("aria-invalid") == "true",
+        "account_heading_exact": bool(visible(page.get_by_text(ACCOUNT_HEADING))),
+        "masked_id_marker": bool(MASKED_ID.search(body)),
+        "player_id_mask_marker": bool(re.search(r"\bPlayer\s*ID\s*:?\s*[*•●]{2,}", body, re.I)),
+        "level_marker": bool(PROFILE_LEVEL.search(body)),
+        "rank_marker": bool(PROFILE_RANK.search(body)),
+        "verified_marker": bool(visible(page.get_by_text(VERIFIED))),
+        "invalid_id_message": bool(re.search(r"\b(?:invalid|incorrect|unknown)\s+(?:player\s*id|user\s*id|account)|(?:player\s*id|account|player)\s+(?:is\s+)?(?:invalid|not found|does not exist)\b", body, re.I)),
+        "region_error_marker": bool(re.search(r"\b(?:region|country)\s+(?:mismatch|not supported|is not supported)|not available in your (?:region|country)\b", body, re.I)),
+        "generic_error_marker": bool(re.search(r"\bsomething went wrong|unable to (?:verify|validate)|please (?:try again|enter a valid)|verification failed\b", body, re.I)),
+        "visible_alert_count": len(visible(page.get_by_role("alert"))),
+        "visible_dialog_count": len(visible(page.get_by_role("dialog"))),
+    }
+    for label in ("Confirm", "Verify", "Continue", "Submit", "OK", "Log in", "Sign in", "Change", "Edit"):
+        facts["button_" + label.lower().replace(" ", "_")] = len(visible(page.get_by_role("button", name=label, exact=True)))
+    for name, value in facts.items():
+        print("Account diagnostic " + stage + ": " + name + "=" + str(value), flush=True)
+
+def collect(page, restrictions, player_id, offline=False, account_only=False):
     check(page, restrictions, offline)
     card, reward = daily_card(page)
     # Fresh contexts cannot infer account-specific eligibility from a public card.
@@ -147,21 +175,38 @@ def collect(page, restrictions, player_id, offline=False):
     # Fresh browser context must not already display a verified profile.
     if profile_visible(page):
         raise Stop("account_confirmation_unverified")
+    if account_only:
+        account_diagnostic(page, player_id, "before")
     field.fill(player_id)
+    check(page, restrictions, offline)
     if not offline:
         print("Stage: account ID entered (value not logged)", flush=True)
     # Submit the observed account field by a normal keyboard interaction once.
     field.press("Enter")
     if not offline:
         print("Stage: Enter pressed to confirm account", flush=True)
+    profile_confirmed = False
     for _ in range(24):
         check(page, restrictions, offline)
-        if profile_visible(page):
+        try:
+            profile_confirmed = profile_visible(page)
+        except Stop as e:
+            if not account_only or str(e) != "account_form_unverified":
+                raise
+            profile_confirmed = False
+        if profile_confirmed:
             break
         page.wait_for_timeout(500)
-    else:
-        raise Stop("account_confirmation_unverified")
     check(page, restrictions, offline)
+    if account_only:
+        account_diagnostic(page, player_id, "after")
+        print("Account diagnostic: existing profile check passed=" + str(profile_confirmed), flush=True)
+        print("Account diagnostic complete. No gift requested.", flush=True)
+        return "account_diagnostic_complete", ""
+    if not profile_confirmed:
+        if not offline:
+            account_diagnostic(page, player_id, "after")
+        raise Stop("account_confirmation_unverified")
     if player_field(page).input_value() != player_id:
         raise Stop("account_confirmation_unverified")
     if not offline:
@@ -186,7 +231,7 @@ def collect(page, restrictions, player_id, offline=False):
         page.wait_for_timeout(500)
     raise Stop("unconfirmed")
 
-def live(probe=False):
+def live(probe=False, account_only=False):
     if os.environ.get("CODM_BROWSER_CLAIM_ALLOWED") != "true" or (not probe and os.environ.get("MANUAL_CLAIM") != "true"):
         raise Stop("authorization_required")
     player_id = os.environ.get("CODM_USERNAME", "").strip()
@@ -236,7 +281,7 @@ def live(probe=False):
             if probe:
                 print("Public probe complete. No account data entered and no gift requested.", flush=True)
                 return "probe_ok", ""
-            return collect(page, restrictions, player_id)
+            return collect(page, restrictions, player_id, account_only=account_only)
         finally:
             # Only the public probe runs without any account data. Never publish
             # a screenshot from a real account session or a restricted page.
@@ -345,6 +390,10 @@ def self_test():
             except Stop as e:
                 assert str(e) == "account_confirmation_unverified"
             assert not page.locator("#result").inner_text()
+            # Account-only diagnostic must never click a reward even when verified.
+            page.set_content(desktop_layout)
+            assert collect(page, [], "TESTPLAYER", True, account_only=True) == ("account_diagnostic_complete","")
+            assert not page.locator("#result").inner_text()
             print("Offline guarded browser adapter tests passed. No store requests.")
         finally:
             context.close()
@@ -354,15 +403,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--probe", action="store_true")
+    parser.add_argument("--account-diagnostic", action="store_true")
     args = parser.parse_args()
-    if args.live and args.probe:
+    if sum((args.live, args.probe, args.account_diagnostic)) > 1:
         parser.error("Select a single mode")
-    if not args.live and not args.probe:
+    if not args.live and not args.probe and not args.account_diagnostic:
         self_test()
         return 0
     status, reward = "unconfirmed", ""
     try:
-        status, reward = live(probe=args.probe)
+        status, reward = live(probe=args.probe, account_only=args.account_diagnostic)
     except Stop as e:
         status = str(e)
     except Exception:
@@ -373,7 +423,7 @@ def main():
     if output:
         with open(output, "a", encoding="utf-8") as f:
             f.write("status=" + status + "\nreward_name=" + reward + "\n")
-    return 0 if status in ("claimed","already","probe_ok") else 1
+    return 0 if status in ("claimed","already","probe_ok","account_diagnostic_complete") else 1
 
 if __name__ == "__main__":
     raise SystemExit(main())
