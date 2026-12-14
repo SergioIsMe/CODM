@@ -31,6 +31,11 @@ jobs:
           python -m playwright install --with-deps chromium
       - name: Offline guarded adapter tests
         run: python controller/browser_claim.py
+      - name: Same-browser public diagnostic (no account data)
+        if: ${{ github.event_name == 'push' && vars.CODM_BROWSER_CLAIM_ALLOWED == 'true' }}
+        env:
+          CODM_BROWSER_CLAIM_ALLOWED: ${{ vars.CODM_BROWSER_CLAIM_ALLOWED }}
+        run: python controller/browser_claim.py --probe
       - name: Manual authorized browser claim
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.manual_claim && vars.CODM_BROWSER_CLAIM_ALLOWED == 'true' }}
         id: claim
