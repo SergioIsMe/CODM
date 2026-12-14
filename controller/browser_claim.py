@@ -14,6 +14,7 @@ STORE = "https://store.callofdutymobile.com/en-gb/codm"
 HOST = "store.callofdutymobile.com"
 PLAYER_LABEL = re.compile(r"^(?:enter (?:your )?)?(?:call of duty(?:: mobile)? )?player id$", re.I)
 ACCOUNT_HEADING = re.compile(r"^ENTER YOUR COD:M ACCOUNT$", re.I)
+KNOWN_PLAYER = 'input#userid[name="userid"]'
 ACCOUNT_INPUT = 'input:not([type]), input[type="text"], input[type="tel"], input[type="number"], input[type="search"]'
 MASKED_ID = re.compile(r"\bPlayer ID\s*:\s*\*{2,}[A-Za-z0-9_-]+", re.I)
 PROFILE_LEVEL = re.compile(r"\bLevel\s+\d+\b", re.I)
@@ -87,10 +88,12 @@ def account_scope(page):
 
 def player_field(page):
     # Observed on the public desktop storefront: id and name are both userid.
-    known = page.locator('input#userid[name="userid"][type="text"]')
+    known = page.locator(KNOWN_PLAYER)
     if known.count():
         fields = visible(known)
         if len(fields) != 1 or not fields[0].is_editable():
+            raise Stop("account_form_unverified")
+        if (fields[0].get_attribute("type") or "text").lower() != "text":
             raise Stop("account_form_unverified")
         if (fields[0].get_attribute("placeholder") or "").strip().lower() != "enter your player id":
             raise Stop("account_form_unverified")
@@ -133,7 +136,7 @@ def collect(page, restrictions, player_id, offline=False):
     # Wait for the observed account form to finish rendering, not just the gift.
     if not offline:
         try:
-            page.locator('input#userid[name="userid"][type="text"]').wait_for(state="visible", timeout=12000)
+            page.locator(KNOWN_PLAYER).wait_for(state="visible", timeout=12000)
         except Error:
             check(page, restrictions, offline)
             raise Stop("account_form_unverified")
@@ -143,6 +146,8 @@ def collect(page, restrictions, player_id, offline=False):
     if profile_visible(page):
         raise Stop("account_confirmation_unverified")
     field.fill(player_id)
+    if not offline:
+        print("Stage: account ID entered (value not logged)", flush=True)
     field.press("Tab")
     for _ in range(24):
         check(page, restrictions, offline)
@@ -154,6 +159,8 @@ def collect(page, restrictions, player_id, offline=False):
     check(page, restrictions, offline)
     if player_field(page).input_value() != player_id:
         raise Stop("account_confirmation_unverified")
+    if not offline:
+        print("Stage: account confirmation verified", flush=True)
     card, reward = daily_card(page)
     if visible(card.get_by_text(ALREADY)):
         return "already", ""
@@ -162,6 +169,8 @@ def collect(page, restrictions, player_id, offline=False):
         raise Stop("unconfirmed")
     check(page, restrictions, offline)
     # Exactly one user-facing claim interaction. No second confirmation or retry.
+    if not offline:
+        print("Stage: requesting one free daily gift", flush=True)
     button.click(timeout=5000)
     for _ in range(30):
         check(page, restrictions, offline)
@@ -172,17 +181,17 @@ def collect(page, restrictions, player_id, offline=False):
         page.wait_for_timeout(500)
     raise Stop("unconfirmed")
 
-def live():
-    if os.environ.get("CODM_BROWSER_CLAIM_ALLOWED") != "true" or os.environ.get("MANUAL_CLAIM") != "true":
+def live(probe=False):
+    if os.environ.get("CODM_BROWSER_CLAIM_ALLOWED") != "true" or (not probe and os.environ.get("MANUAL_CLAIM") != "true"):
         raise Stop("authorization_required")
     player_id = os.environ.get("CODM_USERNAME", "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]{4,100}", player_id):
+    if not probe and not re.fullmatch(r"[A-Za-z0-9_-]{4,100}", player_id):
         raise Stop("account_configuration_invalid")
-    if os.environ.get("CODM_COUNTRY") != "GB":
+    if not probe and os.environ.get("CODM_COUNTRY") != "GB":
         raise Stop("country_configuration_invalid")
     with sync_playwright() as p:
         browser = p.chromium.launch()
-        context = browser.new_context()
+        context = browser.new_context(viewport={"width":1280,"height":900})
         page = context.new_page()
         restrictions = []
         def observe(response):
@@ -195,6 +204,33 @@ def live():
             if not response or response.status >= 400:
                 raise Stop("restricted" if response and response.status in (401,403,429) else "unconfirmed")
             page.get_by_text("DAILY GIFT",exact=True).first.wait_for(state="visible",timeout=12000)
+            check(page, restrictions)
+            print("Stage: public store loaded", flush=True)
+            page.wait_for_timeout(2500)
+            check(page, restrictions)
+            print("Stage: UK label visible:", bool(visible(page.get_by_text("United Kingdom", exact=True))), flush=True)
+            if not visible(page.get_by_text("United Kingdom", exact=True)):
+                raise Stop("region_unconfirmed")
+            known = page.locator(KNOWN_PLAYER)
+            try:
+                known.wait_for(state="visible", timeout=12000)
+            except Error:
+                check(page, restrictions)
+                print("Stage: account input wait failed; id matches:", page.locator("input#userid").count(), "name matches:", page.locator('input[name="userid"]').count(), flush=True)
+                raise Stop("account_form_unverified")
+            check(page, restrictions)
+            print("Stage: observed input matches:", known.count(), flush=True)
+            if known.count() == 1:
+                print("Stage: explicit type attribute present:", known.get_attribute("type") is not None, flush=True)
+                print("Stage: expected placeholder:", (known.get_attribute("placeholder") or "").strip().lower() == "enter your player id", flush=True)
+                print("Stage: field editable:", known.is_editable(), flush=True)
+            player_field(page)
+            print("Stage: account field verified", flush=True)
+            daily_card(page)
+            print("Stage: free gift card verified", flush=True)
+            if probe:
+                print("Public probe complete. No account data entered and no gift requested.", flush=True)
+                return "probe_ok", ""
             return collect(page, restrictions, player_id)
         finally:
             context.close()
@@ -262,6 +298,15 @@ def self_test():
                 raise AssertionError("Unexpected account input accepted")
             except Stop as e:
                 assert str(e) == "account_form_unverified"
+            # HTML input type defaults to text even when the attribute is absent.
+            page.set_content(desktop_layout.replace(' type="text" placeholder="Enter your Player ID"', ' placeholder="Enter your Player ID"'))
+            assert collect(page, [], "TESTPLAYER", True) == ("claimed","Legendary Secret Cache")
+            page.set_content(desktop_layout.replace('type="text" placeholder="Enter your Player ID"', 'type="password" placeholder="Enter your Player ID"'))
+            try:
+                collect(page, [], "TESTPLAYER", True)
+                raise AssertionError("Password field accepted")
+            except Stop as e:
+                assert str(e) == "account_form_unverified"
             print("Offline guarded browser adapter tests passed. No store requests.")
         finally:
             context.close()
@@ -270,13 +315,16 @@ def self_test():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--live", action="store_true")
+    parser.add_argument("--probe", action="store_true")
     args = parser.parse_args()
-    if not args.live:
+    if args.live and args.probe:
+        parser.error("Select a single mode")
+    if not args.live and not args.probe:
         self_test()
         return 0
     status, reward = "unconfirmed", ""
     try:
-        status, reward = live()
+        status, reward = live(probe=args.probe)
     except Stop as e:
         status = str(e)
     except Exception:
@@ -287,7 +335,7 @@ def main():
     if output:
         with open(output, "a", encoding="utf-8") as f:
             f.write("status=" + status + "\nreward_name=" + reward + "\n")
-    return 0 if status in ("claimed","already") else 1
+    return 0 if status in ("claimed","already","probe_ok") else 1
 
 if __name__ == "__main__":
     raise SystemExit(main())
