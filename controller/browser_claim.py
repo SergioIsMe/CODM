@@ -15,7 +15,7 @@ STORE = "https://store.callofdutymobile.com/en-gb/codm"
 HOST = "store.callofdutymobile.com"
 PLAYER_LABEL = re.compile(r"^(?:enter (?:your )?)?(?:call of duty(?:: mobile)? )?player id$", re.I)
 ACCOUNT_HEADING = re.compile(r"^ENTER YOUR COD:M ACCOUNT$", re.I)
-KNOWN_PLAYER = 'input#userid[name="userid"]'
+KNOWN_PLAYER = 'input[placeholder="Enter your Player ID" i]'
 ACCOUNT_INPUT = 'input:not([type]), input[type="text"], input[type="tel"], input[type="number"], input[type="search"]'
 MASKED_ID = re.compile(r"\bPlayer ID\s*:\s*\*{2,}[A-Za-z0-9_-]+", re.I)
 PROFILE_LEVEL = re.compile(r"\bLevel\s+\d+\b", re.I)
@@ -88,7 +88,7 @@ def account_scope(page):
     return None, None
 
 def player_field(page):
-    # Observed on the public desktop storefront: id and name are both userid.
+    # Public diagnostics confirmed a stable placeholder but changing id/name.
     known = page.locator(KNOWN_PLAYER)
     if known.count():
         fields = visible(known)
@@ -96,9 +96,10 @@ def player_field(page):
             raise Stop("account_form_unverified")
         if (fields[0].get_attribute("type") or "text").lower() != "text":
             raise Stop("account_form_unverified")
-        if (fields[0].get_attribute("placeholder") or "").strip().lower() != "enter your player id":
-            raise Stop("account_form_unverified")
         return fields[0]
+    # An old technical identifier with a changed label is not a safe fallback.
+    if page.locator('input#userid[name="userid"]').count():
+        raise Stop("account_form_unverified")
     field, _ = account_scope(page)
     if field is not None:
         return field
@@ -217,7 +218,7 @@ def live(probe=False):
                 known.wait_for(state="visible", timeout=12000)
             except Error:
                 check(page, restrictions)
-                print("Stage: account input wait failed; id matches:", page.locator("input#userid").count(), "name matches:", page.locator('input[name="userid"]').count(), flush=True)
+                print("Stage: account input wait failed; placeholder matches:", page.locator(KNOWN_PLAYER).count(), flush=True)
                 raise Stop("account_form_unverified")
             check(page, restrictions)
             print("Stage: observed input matches:", known.count(), flush=True)
@@ -321,6 +322,16 @@ def self_test():
             try:
                 collect(page, [], "TESTPLAYER", True)
                 raise AssertionError("Password field accepted")
+            except Stop as e:
+                assert str(e) == "account_form_unverified"
+            # Actual diagnostic: exact placeholder remains when id/name differ.
+            changed_id = desktop_layout.replace('id="userid" name="userid"', 'id="different-id" name="different-name"')
+            page.set_content(changed_id)
+            assert collect(page, [], "TESTPLAYER", True) == ("claimed","Legendary Secret Cache")
+            page.set_content(changed_id.replace('<input type="text" placeholder="Search">', '<input type="text" placeholder="Enter your Player ID">'))
+            try:
+                collect(page, [], "TESTPLAYER", True)
+                raise AssertionError("Ambiguous placeholder accepted")
             except Stop as e:
                 assert str(e) == "account_form_unverified"
             print("Offline guarded browser adapter tests passed. No store requests.")
