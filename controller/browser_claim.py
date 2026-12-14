@@ -150,7 +150,10 @@ def collect(page, restrictions, player_id, offline=False):
     field.fill(player_id)
     if not offline:
         print("Stage: account ID entered (value not logged)", flush=True)
-    field.press("Tab")
+    # Submit the observed account field by a normal keyboard interaction once.
+    field.press("Enter")
+    if not offline:
+        print("Stage: Enter pressed to confirm account", flush=True)
     for _ in range(24):
         check(page, restrictions, offline)
         if profile_visible(page):
@@ -259,7 +262,7 @@ def self_test():
         context = browser.new_context(service_workers="block")
         context.route("**/*", lambda route: route.abort())
         page = context.new_page()
-        template = """<label>Player ID<input onblur="document.querySelector('#verified').textContent='Player ID verified'"></label>
+        template = """<label>Player ID<input onkeydown="if(event.key==='Enter')document.querySelector('#verified').textContent='Player ID verified'"></label>
         <p id="verified"></p><section><h2>DAILY GIFT</h2><p>2× Legendary Secret Cache</p><p>Limit: 1 /day</p>
         <button onclick="window.claims=(window.claims||0)+1;document.querySelector('#result').textContent='Gift successfully claimed'">CLAIM GIFT</button>
         <p id="result"></p></section><section><h2>SEASONAL GIFT</h2><button onclick="window.wrong=true">CLAIM GIFT</button></section>"""
@@ -290,9 +293,9 @@ def self_test():
                 assert str(e) == "account_form_unverified"
             # Match the actual visible storefront account layout, using only synthetic identifiers.
             actual_layout = template.replace(
-                """<label>Player ID<input onblur="document.querySelector('#verified').textContent='Player ID verified'"></label>
+                """<label>Player ID<input onkeydown="if(event.key==='Enter')document.querySelector('#verified').textContent='Player ID verified'"></label>
         <p id="verified"></p>""",
-                """<section><h2>ENTER YOUR COD:M ACCOUNT</h2><div><input type="text" onblur="document.querySelector('#profile').hidden=false"></div>
+                """<section><h2>ENTER YOUR COD:M ACCOUNT</h2><div><input type="text" onkeydown="if(event.key==='Enter')document.querySelector('#profile').hidden=false"></div>
                 <div id="profile" hidden>Test Player (Player ID:***ABC)<br>Level 308 MP Rank: Grand Master II</div></section>"""
             )
             page.set_content(actual_layout)
@@ -334,6 +337,14 @@ def self_test():
                 raise AssertionError("Ambiguous placeholder accepted")
             except Stop as e:
                 assert str(e) == "account_form_unverified"
+            # An Enter key with no verification must never trigger a gift.
+            page.set_content(desktop_layout.replace("event.key==='Enter'", "event.key==='Escape'"))
+            try:
+                collect(page, [], "TESTPLAYER", True)
+                raise AssertionError("Unverified account accepted")
+            except Stop as e:
+                assert str(e) == "account_confirmation_unverified"
+            assert not page.locator("#result").inner_text()
             print("Offline guarded browser adapter tests passed. No store requests.")
         finally:
             context.close()
