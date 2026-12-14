@@ -63,6 +63,46 @@ def age_prompt_present(page):
             return True
     return False
 
+def age_public_diagnostic(page, restrictions, offline=False):
+    """Inspect the public age dialog before entering any account identifier."""
+    import json
+    check(page, restrictions, offline)
+    candidates = []
+    for dialog in visible(page.get_by_role("dialog")):
+        if AGE_HINT.search(dialog.inner_text(timeout=2000)) or visible(dialog.get_by_text(AGE_QUESTION)):
+            candidates.append(dialog)
+    if not candidates:
+        questions = visible(page.get_by_text(AGE_QUESTION))
+        if len(questions) == 1:
+            scope = questions[0]
+            for _ in range(7):
+                if scope.evaluate("e => ['BODY','HTML'].includes(e.tagName)"):
+                    break
+                if visible(scope.get_by_role("button")):
+                    candidates.append(scope)
+                    break
+                scope = scope.locator("..")
+    print("Age public diagnostic: matching containers=" + str(len(candidates)), flush=True)
+    if len(candidates) != 1:
+        return
+    scope = candidates[0]
+    # Only inspect public dialogue text; never read values, attributes, links,
+    # account content, cookies, screenshots or arbitrary page text.
+    def safe_label(text):
+        text = " ".join(text.split())
+        text = re.sub(r"https?://\S+|[\w.+-]+@[\w.-]+\.\w+|\b\d{5,}\b", "[redacted]", text)
+        return text[:400]
+    text = safe_label(scope.inner_text(timeout=2000))
+    print("Age public diagnostic: dialog text=" + json.dumps(text, ensure_ascii=True), flush=True)
+    for role in ("button", "link", "checkbox", "radio"):
+        controls = visible(scope.get_by_role(role))
+        print("Age public diagnostic: " + role + " count=" + str(len(controls)), flush=True)
+        for control in controls[:6]:
+            label = safe_label(control.inner_text(timeout=1000))
+            print("Age public diagnostic: " + role + " label=" + json.dumps(label, ensure_ascii=True)
+                  + " enabled=" + str(control.is_enabled()), flush=True)
+    print("Age public diagnostic: text input count=" + str(len(visible(scope.locator('input:not([type]),input[type="text"],input[type="date"],input[type="number"]')))), flush=True)
+
 def confirm_adult_prompt(page, restrictions, authorized=False, offline=False):
     # A truthful answer through the ordinary visible UI, never a cookie or DOM
     # modification. Only manual runs with an explicit adult attestation opt in.
@@ -72,6 +112,8 @@ def confirm_adult_prompt(page, restrictions, authorized=False, offline=False):
         print("Age gate: not detected", flush=True)
         return False
     print("Age gate: detected", flush=True)
+    # Called only before the account field is populated.
+    age_public_diagnostic(page, restrictions, offline)
     if not authorized:
         raise Stop("age_confirmation_required")
     if len(questions) != 1:
@@ -841,6 +883,14 @@ def self_test():
                 raise AssertionError("Ambiguous age gate accepted")
             except Stop as e:
                 assert str(e) == "age_prompt_unrecognized"
+            page.set_content(gate.replace("Are you 18 or older?", "Age verification: are you aged 18 years or older?").replace("<button>Yes</button>", "<button>Continue</button>"))
+            try:
+                confirm_adult_prompt(page, [], authorized=True, offline=True)
+                raise AssertionError("Unrecognized gate accepted")
+            except Stop as e:
+                assert str(e) == "age_prompt_unrecognized"
+            assert age_prompt_present(page)
+            assert not page.locator("#result").inner_text()
             page.set_content(template)
             assert not confirm_adult_prompt(page, [], authorized=True, offline=True)
             print("Offline guarded browser adapter tests passed. No store requests.")
