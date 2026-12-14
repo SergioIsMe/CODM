@@ -159,7 +159,27 @@ def account_diagnostic(page, player_id, stage):
     for name, value in facts.items():
         print("Account diagnostic " + stage + ": " + name + "=" + str(value), flush=True)
 
-def collect(page, restrictions, player_id, offline=False, account_only=False):
+def enter_player_id(page, field, restrictions, player_id, input_mode, offline=False):
+    check(page, restrictions, offline)
+    if input_mode not in ("fill", "typing"):
+        raise Stop("input_mode_invalid")
+    if field.input_value():
+        raise Stop("account_form_unverified")
+    if input_mode == "fill":
+        # Paste-like insertion through the standard browser input interface.
+        field.fill(player_id)
+    else:
+        # Ordinary keyboard input, to support forms listening to key events.
+        # No stealth, random timing, or retries on access restrictions.
+        field.focus()
+        for char in player_id:
+            check(page, restrictions, offline)
+            field.press_sequentially(char)
+    check(page, restrictions, offline)
+    if field.input_value() != player_id:
+        raise Stop("account_form_unverified")
+
+def collect(page, restrictions, player_id, offline=False, account_only=False, input_mode="fill"):
     check(page, restrictions, offline)
     card, reward = daily_card(page)
     # Fresh contexts cannot infer account-specific eligibility from a public card.
@@ -177,9 +197,9 @@ def collect(page, restrictions, player_id, offline=False, account_only=False):
         raise Stop("account_confirmation_unverified")
     if account_only:
         account_diagnostic(page, player_id, "before")
-    field.fill(player_id)
-    check(page, restrictions, offline)
+    enter_player_id(page, field, restrictions, player_id, input_mode, offline)
     if not offline:
+        print("Stage: input mode=" + input_mode, flush=True)
         print("Stage: account ID entered (value not logged)", flush=True)
     # Submit the observed account field by a normal keyboard interaction once.
     field.press("Enter")
@@ -231,7 +251,7 @@ def collect(page, restrictions, player_id, offline=False, account_only=False):
         page.wait_for_timeout(500)
     raise Stop("unconfirmed")
 
-def live(probe=False, account_only=False):
+def live(probe=False, account_only=False, input_mode="fill"):
     if os.environ.get("CODM_BROWSER_CLAIM_ALLOWED") != "true" or (not probe and os.environ.get("MANUAL_CLAIM") != "true"):
         raise Stop("authorization_required")
     player_id = os.environ.get("CODM_USERNAME", "").strip()
@@ -281,7 +301,7 @@ def live(probe=False, account_only=False):
             if probe:
                 print("Public probe complete. No account data entered and no gift requested.", flush=True)
                 return "probe_ok", ""
-            return collect(page, restrictions, player_id, account_only=account_only)
+            return collect(page, restrictions, player_id, account_only=account_only, input_mode=input_mode)
         finally:
             # Only the public probe runs without any account data. Never publish
             # a screenshot from a real account session or a restricted page.
@@ -394,6 +414,18 @@ def self_test():
             page.set_content(desktop_layout)
             assert collect(page, [], "TESTPLAYER", True, account_only=True) == ("account_diagnostic_complete","")
             assert not page.locator("#result").inner_text()
+            # Both input methods must remain diagnostic-only if selected.
+            page.set_content(desktop_layout)
+            assert collect(page, [], "TESTPLAYER", True, account_only=True, input_mode="typing") == ("account_diagnostic_complete","")
+            assert not page.locator("#result").inner_text()
+            # Keyboard event compatibility, tested without any external requests.
+            page.set_content('<input placeholder="Enter your Player ID" onkeydown="window.keys=(window.keys||0)+1">')
+            enter_player_id(page, player_field(page), [], "TESTPLAYER", "typing", True)
+            assert page.evaluate("window.keys") == len("TESTPLAYER")
+            page.set_content('<input placeholder="Enter your Player ID" onkeydown="window.keys=(window.keys||0)+1">')
+            page.evaluate("window.keys=0")
+            enter_player_id(page, player_field(page), [], "TESTPLAYER", "fill", True)
+            assert page.evaluate("window.keys") == 0
             print("Offline guarded browser adapter tests passed. No store requests.")
         finally:
             context.close()
@@ -404,6 +436,7 @@ def main():
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--probe", action="store_true")
     parser.add_argument("--account-diagnostic", action="store_true")
+    parser.add_argument("--input-mode", choices=("fill", "typing"), default="fill")
     args = parser.parse_args()
     if sum((args.live, args.probe, args.account_diagnostic)) > 1:
         parser.error("Select a single mode")
@@ -412,7 +445,7 @@ def main():
         return 0
     status, reward = "unconfirmed", ""
     try:
-        status, reward = live(probe=args.probe, account_only=args.account_diagnostic)
+        status, reward = live(probe=args.probe, account_only=args.account_diagnostic, input_mode=args.input_mode)
     except Stop as e:
         status = str(e)
     except Exception:
