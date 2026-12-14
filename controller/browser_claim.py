@@ -1,0 +1,200 @@
+"""Guarded, manually initiated browser claim for an authorized store integration.
+
+No API replay, stealth, CAPTCHA handling, alternate hosts, payment or retry.
+The live UI contract is deliberately fail-closed until verified.
+"""
+import argparse
+import os
+import re
+from urllib.parse import urlsplit
+
+from playwright.sync_api import sync_playwright, Error
+
+STORE = "https://store.callofdutymobile.com/en-gb/codm"
+HOST = "store.callofdutymobile.com"
+PLAYER_LABEL = re.compile(r"^(?:enter (?:your )?)?(?:call of duty(?:: mobile)? )?player id$", re.I)
+REWARD = re.compile(r"\b(?:\d+\s*[x×]\s*)?(Epic|Legendary|Mythic) Secret Cache\b", re.I)
+LIMIT = re.compile(r"^Limit:\s*1\s*/\s*day$", re.I)
+PRICE = re.compile(r"[£€$]\s*\d|\b(?:buy now|checkout|payment method|cod points|CP)\b", re.I)
+VERIFIED = re.compile(r"^(?:player(?: id)?|account) (?:is )?verified$", re.I)
+SUCCESS = re.compile(r"^(?:gift successfully claimed|daily gift successfully claimed|reward successfully claimed)$", re.I)
+ALREADY = re.compile(r"^(?:already claimed|daily gift already claimed|you have already claimed (?:this|your daily) gift)$", re.I)
+BLOCKED = re.compile(r"^(?:access denied|access restricted|verify (?:that )?you are human|captcha required|too many requests|please complete (?:the )?captcha)$", re.I)
+
+class Stop(Exception):
+    pass
+
+def visible(loc):
+    return [loc.nth(i) for i in range(loc.count()) if loc.nth(i).is_visible()]
+
+def exactly(loc):
+    matches = visible(loc)
+    if len(matches) != 1:
+        raise Stop("unconfirmed")
+    return matches[0]
+
+def check(page, restrictions, offline=False):
+    if restrictions:
+        raise Stop("restricted")
+    if not offline and (urlsplit(page.url).scheme != "https" or urlsplit(page.url).hostname != HOST):
+        raise Stop("unexpected_destination")
+    if visible(page.get_by_text(BLOCKED)):
+        raise Stop("restricted")
+    if visible(page.locator('iframe[title*="challenge" i], iframe[title*="captcha" i], input[name="captcha"]')):
+        raise Stop("restricted")
+
+def daily_card(page):
+    label = exactly(page.get_by_text("DAILY GIFT", exact=True))
+    card = label
+    for _ in range(10):
+        card = card.locator("..")
+        if visible(card.get_by_text(LIMIT)):
+            if len(visible(card.get_by_text("DAILY GIFT", exact=True))) != 1:
+                raise Stop("unconfirmed")
+            # Never act on a card that includes payment controls or currency prices.
+            text = card.inner_text(timeout=2000)
+            if PRICE.search(text):
+                raise Stop("unconfirmed")
+            tiers = REWARD.findall(text)
+            if len(tiers) != 1:
+                raise Stop("unconfirmed")
+            return card, tiers[0].title() + " Secret Cache"
+    raise Stop("unconfirmed")
+
+def player_field(page):
+    fields = visible(page.get_by_role("textbox", name=PLAYER_LABEL))
+    if not fields:
+        fields = visible(page.get_by_placeholder(PLAYER_LABEL))
+    if len(fields) != 1 or not fields[0].is_editable():
+        raise Stop("account_form_unverified")
+    if (fields[0].get_attribute("type") or "").lower() == "password":
+        raise Stop("account_form_unverified")
+    return fields[0]
+
+def collect(page, restrictions, player_id, offline=False):
+    check(page, restrictions, offline)
+    card, reward = daily_card(page)
+    # Fresh contexts cannot infer account-specific eligibility from a public card.
+    field = player_field(page)
+    field.fill(player_id)
+    field.press("Tab")
+    # Never guess at account confirmation, click generic login/continue buttons,
+    # or follow an unverified flow. A different UI needs an approved adapter.
+    try:
+        page.get_by_text(VERIFIED).first.wait_for(state="visible", timeout=10000)
+    except Error:
+        check(page, restrictions, offline)
+        raise Stop("account_confirmation_unverified")
+    check(page, restrictions, offline)
+    if field.input_value() != player_id:
+        raise Stop("account_confirmation_unverified")
+    card, reward = daily_card(page)
+    if visible(card.get_by_text(ALREADY)):
+        return "already", ""
+    button = exactly(card.get_by_text("CLAIM GIFT", exact=True))
+    if not button.is_enabled():
+        raise Stop("unconfirmed")
+    check(page, restrictions, offline)
+    # Exactly one user-facing claim interaction. No second confirmation or retry.
+    button.click(timeout=5000)
+    for _ in range(30):
+        check(page, restrictions, offline)
+        if visible(page.get_by_text(ALREADY)):
+            return "already", ""
+        if visible(page.get_by_text(SUCCESS)):
+            return "claimed", reward
+        page.wait_for_timeout(500)
+    raise Stop("unconfirmed")
+
+def live():
+    if os.environ.get("CODM_BROWSER_CLAIM_ALLOWED") != "true" or os.environ.get("MANUAL_CLAIM") != "true":
+        raise Stop("authorization_required")
+    player_id = os.environ.get("CODM_USERNAME", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{4,100}", player_id):
+        raise Stop("account_configuration_invalid")
+    if os.environ.get("CODM_COUNTRY") != "GB":
+        raise Stop("country_configuration_invalid")
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        context = browser.new_context()
+        page = context.new_page()
+        restrictions = []
+        def observe(response):
+            host = urlsplit(response.url).hostname or ""
+            if (host == HOST or host.endswith(".codashop.com")) and response.status in (401,403,429):
+                restrictions.append(response.status)
+        page.on("response", observe)
+        try:
+            response = page.goto(STORE, wait_until="domcontentloaded", timeout=30000)
+            if not response or response.status >= 400:
+                raise Stop("restricted" if response and response.status in (401,403,429) else "unconfirmed")
+            page.get_by_text("DAILY GIFT",exact=True).first.wait_for(state="visible",timeout=12000)
+            return collect(page, restrictions, player_id)
+        finally:
+            context.close()
+            browser.close()
+
+def self_test():
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        context = browser.new_context(service_workers="block")
+        context.route("**/*", lambda route: route.abort())
+        page = context.new_page()
+        template = """<label>Player ID<input onblur="document.querySelector('#verified').textContent='Player ID verified'"></label>
+        <p id="verified"></p><section><h2>DAILY GIFT</h2><p>2× Legendary Secret Cache</p><p>Limit: 1 /day</p>
+        <button onclick="window.claims=(window.claims||0)+1;document.querySelector('#result').textContent='Gift successfully claimed'">CLAIM GIFT</button>
+        <p id="result"></p></section><section><h2>SEASONAL GIFT</h2><button onclick="window.wrong=true">CLAIM GIFT</button></section>"""
+        try:
+            page.set_content(template)
+            assert collect(page, [], "TESTPLAYER", True) == ("claimed","Legendary Secret Cache")
+            assert page.evaluate("window.claims") == 1
+            assert page.evaluate("Boolean(window.wrong)") is False
+            page.set_content(template.replace("2× Legendary Secret Cache","2× Legendary Secret Cache £0.99"))
+            try:
+                collect(page, [], "TESTPLAYER", True)
+                raise AssertionError("Paid card accepted")
+            except Stop as e:
+                assert str(e) == "unconfirmed"
+            page.set_content(template)
+            try:
+                collect(page, [403], "TESTPLAYER", True)
+                raise AssertionError("Restricted response accepted")
+            except Stop as e:
+                assert str(e) == "restricted"
+            page.set_content(template.replace("Gift successfully claimed","Already claimed"))
+            assert collect(page, [], "TESTPLAYER", True) == ("already","")
+            page.set_content(template.replace("Player ID","Unknown field"))
+            try:
+                collect(page, [], "TESTPLAYER", True)
+                raise AssertionError("Unknown account form accepted")
+            except Stop as e:
+                assert str(e) == "account_form_unverified"
+            print("Offline guarded browser adapter tests passed. No store requests.")
+        finally:
+            context.close()
+            browser.close()
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--live", action="store_true")
+    args = parser.parse_args()
+    if not args.live:
+        self_test()
+        return 0
+    status, reward = "unconfirmed", ""
+    try:
+        status, reward = live()
+    except Stop as e:
+        status = str(e)
+    except Exception:
+        # Never log browser error details, page contents, credentials or account IDs.
+        status = "unconfirmed"
+    print("Browser result: " + status)
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a", encoding="utf-8") as f:
+            f.write("status=" + status + "\nreward_name=" + reward + "\n")
+    return 0 if status in ("claimed","already") else 1
+
+if __name__ == "__main__":
+    raise SystemExit(main())
