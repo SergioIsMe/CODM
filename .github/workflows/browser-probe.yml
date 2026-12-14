@@ -2,7 +2,7 @@ name: Browser compatibility test
 on:
   push:
     branches: [master]
-    paths: ['.github/workflows/browser-probe.yml', 'controller/browser_probe.py']
+    paths: ['.github/workflows/browser-probe.yml', 'controller/browser_probe.py', 'controller/browser_claim_fixture.py']
   workflow_dispatch:
     inputs:
       public_page:
@@ -28,6 +28,8 @@ jobs:
           python -m playwright install --with-deps chromium
       - name: Offline browser smoke test
         run: python controller/browser_probe.py
+      - name: Offline gift collection scenarios
+        run: python controller/browser_claim_fixture.py
       - name: Authorized public storefront check
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.public_page && vars.CODM_AUTOMATION_ALLOWED == 'true' }}
         run: python controller/browser_probe.py --public-page
