@@ -13,6 +13,13 @@ on:
         description: 'Check account confirmation only (no gift request)'
         type: boolean
         default: false
+      input_mode:
+        description: 'Player ID entry: fill (paste-like) or typing (key events)'
+        type: choice
+        options:
+          - fill
+          - typing
+        default: fill
 permissions:
   contents: read
 concurrency:
@@ -55,7 +62,8 @@ jobs:
           MANUAL_CLAIM: 'true'
           CODM_USERNAME: ${{ secrets.CODM_USERNAME }}
           CODM_COUNTRY: ${{ secrets.CODM_COUNTRY }}
-        run: python controller/browser_claim.py --account-diagnostic
+          INPUT_MODE: ${{ inputs.input_mode }}
+        run: python controller/browser_claim.py --account-diagnostic --input-mode "$INPUT_MODE"
       - name: Manual authorized browser claim
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.manual_claim && !inputs.account_diagnostic && vars.CODM_BROWSER_CLAIM_ALLOWED == 'true' }}
         id: claim
@@ -64,7 +72,8 @@ jobs:
           MANUAL_CLAIM: 'true'
           CODM_USERNAME: ${{ secrets.CODM_USERNAME }}
           CODM_COUNTRY: ${{ secrets.CODM_COUNTRY }}
-        run: python controller/browser_claim.py --live
+          INPUT_MODE: ${{ inputs.input_mode }}
+        run: python controller/browser_claim.py --live --input-mode "$INPUT_MODE"
       - name: Send private result
         if: ${{ always() && !cancelled() && steps.claim.outcome != 'skipped' && steps.claim.outcome != '' }}
         env:
