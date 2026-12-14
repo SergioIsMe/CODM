@@ -63,7 +63,7 @@ jobs:
           CODM_USERNAME: ${{ secrets.CODM_USERNAME }}
           CODM_COUNTRY: ${{ secrets.CODM_COUNTRY }}
           INPUT_MODE: ${{ inputs.input_mode }}
-        run: python controller/browser_claim.py --account-diagnostic --input-mode "$INPUT_MODE" --confirmation-mode click_heading
+        run: python controller/browser_claim.py --account-diagnostic --input-mode "$INPUT_MODE" --confirmation-mode blur
       - name: Manual authorized browser claim
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.manual_claim && !inputs.account_diagnostic && vars.CODM_BROWSER_CLAIM_ALLOWED == 'true' }}
         id: claim
