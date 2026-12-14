@@ -281,6 +281,13 @@ def account_diagnostic(page, player_id, stage):
                  c.get_attribute("title") or c.get_attribute("value"))
             for c in controls
         )
+    if len(fields) == 1:
+        facts["native_field_valid"] = fields[0].evaluate("e => e.validity.valid")
+        facts["native_pattern_mismatch"] = fields[0].evaluate("e => e.validity.patternMismatch")
+        facts["native_value_missing"] = fields[0].evaluate("e => e.validity.valueMissing")
+        facts["native_too_short"] = fields[0].evaluate("e => e.validity.tooShort")
+        facts["native_too_long"] = fields[0].evaluate("e => e.validity.tooLong")
+        facts["field_focused"] = fields[0].evaluate("e => e === document.activeElement")
     for label in ("Confirm", "Verify", "Continue", "Submit", "OK", "Log in", "Sign in", "Change", "Edit"):
         facts["button_" + label.lower().replace(" ", "_")] = len(visible(page.get_by_role("button", name=label, exact=True)))
     for name, value in facts.items():
@@ -317,7 +324,7 @@ def click_account_heading(page, restrictions, offline=False):
     check(page, restrictions, offline)
 
 def collect(page, restrictions, player_id, offline=False, account_only=False, input_mode="fill", confirmation_mode="enter"):
-    if confirmation_mode not in ("enter", "click_heading") or (confirmation_mode == "click_heading" and not account_only):
+    if confirmation_mode not in ("enter", "click_heading", "blur") or (confirmation_mode != "enter" and not account_only):
         raise Stop("confirmation_mode_invalid")
     check(page, restrictions, offline)
     card, reward = daily_card(page)
@@ -341,7 +348,14 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
     if not offline:
         print("Stage: input mode=" + input_mode, flush=True)
         print("Stage: account ID entered (value not logged)", flush=True)
-    if confirmation_mode == "click_heading":
+    if confirmation_mode == "blur":
+        # Standard browser focus change; never force a click or bypass overlays.
+        check(page, restrictions, offline)
+        print("Stage: account field focused before blur:", field.evaluate("e => e === document.activeElement"), flush=True)
+        field.blur(timeout=4000)
+        check(page, restrictions, offline)
+        print("Stage: account field blur completed", flush=True)
+    elif confirmation_mode == "click_heading":
         click_account_heading(page, restrictions, offline)
         if not offline:
             print("Stage: clicked non-interactive account heading to move focus", flush=True)
@@ -587,6 +601,16 @@ def self_test():
                 raise AssertionError("Interactive heading accepted")
             except Stop as e:
                 assert str(e) == "account_heading_not_safe"
+            # Native focus change: no mouse target is required and no gift is clicked.
+            page.set_content(blur_layout)
+            assert collect(page, [], "TESTPLAYER", True, account_only=True, confirmation_mode="blur") == ("account_diagnostic_complete","")
+            assert page.locator("#profile").is_visible()
+            assert not page.locator("#result").inner_text()
+            try:
+                collect(page, [], "TESTPLAYER", True, confirmation_mode="blur")
+                raise AssertionError("Diagnostic-only mode accepted for live claim")
+            except Stop as e:
+                assert str(e) == "confirmation_mode_invalid"
             print("Offline guarded browser adapter tests passed. No store requests.")
         finally:
             context.close()
@@ -598,7 +622,7 @@ def main():
     parser.add_argument("--probe", action="store_true")
     parser.add_argument("--account-diagnostic", action="store_true")
     parser.add_argument("--input-mode", choices=("fill", "typing"), default="fill")
-    parser.add_argument("--confirmation-mode", choices=("enter", "click_heading"), default="enter")
+    parser.add_argument("--confirmation-mode", choices=("enter", "click_heading", "blur"), default="enter")
     args = parser.parse_args()
     if sum((args.live, args.probe, args.account_diagnostic)) > 1:
         parser.error("Select a single mode")
