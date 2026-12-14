@@ -345,6 +345,42 @@ def account_diagnostic(page, player_id, stage):
     for name, value in facts.items():
         print("Account diagnostic " + stage + ": " + name + "=" + str(value), flush=True)
 
+def gift_control_diagnostic(page, restrictions, offline=False):
+    """Inspect the normal free gift control, without submitting or altering anything."""
+    check(page, restrictions, offline)
+    card, _ = daily_card(page)
+    buttons = visible(card.get_by_text("CLAIM GIFT", exact=True))
+    facts = {"already_claimed_marker": bool(visible(card.get_by_text(ALREADY))),
+             "claim_label_count": len(buttons),
+             "button_enabled": False, "button_aria_disabled": False,
+             "native_button": False, "native_submit": False,
+             "button_has_form": False, "same_form_as_uid": False,
+             "form_no_validate": False, "button_form_no_validate": False,
+             "uid_will_validate": False, "uid_too_short": False}
+    if len(buttons) == 1:
+        label = buttons[0]
+        # Read the actual control's native/ARIA state; never invoke any handlers.
+        field = player_field(page)
+        facts.update(label.evaluate("""(e, uid) => {
+            const b = e.closest('button, input[type="submit"], input[type="button"], [role="button"], a') || e;
+            return {
+                native_button: b instanceof HTMLButtonElement || b instanceof HTMLInputElement,
+                native_submit: (b instanceof HTMLButtonElement || b instanceof HTMLInputElement) && b.type === 'submit',
+                button_has_form: Boolean(b.form),
+                same_form_as_uid: Boolean(b.form && uid.form && b.form === uid.form),
+                form_no_validate: Boolean(b.form && b.form.noValidate),
+                button_form_no_validate: Boolean(b.formNoValidate),
+                button_aria_disabled: Boolean(b.closest('[aria-disabled="true"]')),
+                uid_will_validate: Boolean(uid.willValidate),
+                uid_too_short: Boolean(uid.validity && uid.validity.tooShort)
+            };
+        }""", field.element_handle(timeout=2000)))
+        facts["button_enabled"] = label.is_enabled() and not facts["button_aria_disabled"]
+    check(page, restrictions, offline)
+    for name, value in facts.items():
+        print("Gift control diagnostic: " + name + "=" + str(value), flush=True)
+    return facts
+
 def enter_player_id(page, field, restrictions, player_id, input_mode, offline=False):
     check(page, restrictions, offline)
     if input_mode not in ("fill", "typing"):
@@ -437,6 +473,8 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
         for key, value in account_identity_facts(page, player_id).items():
             print("Account identity diagnostic: " + key + "=" + str(value), flush=True)
         print("Account diagnostic: existing profile check passed=" + str(profile_confirmed), flush=True)
+        if profile_confirmed:
+            gift_control_diagnostic(page, restrictions, offline)
         print("Account diagnostic complete. No gift requested.", flush=True)
         return "account_diagnostic_complete", ""
     if not profile_confirmed:
@@ -708,6 +746,18 @@ def self_test():
                 raise AssertionError("Non-numeric UID accepted")
             except Stop as e:
                 assert str(e) == "account_input_invalid"
+            assert not page.locator("#result").inner_text()
+            # Read-only gift-control diagnosis must never request a gift, even
+            # when a normal button is enabled and the field is too short.
+            page.set_content(invalid_layout)
+            assert collect(page, [], uid, True, account_only=True, confirmation_mode="blur") == ("account_diagnostic_complete","")
+            state = gift_control_diagnostic(page, [], True)
+            assert state["claim_label_count"] == 1 and state["button_enabled"]
+            assert state["uid_too_short"] and not state["same_form_as_uid"]
+            assert not page.locator("#result").inner_text()
+            page.set_content(invalid_layout.replace('<button onclick="window.claims=', '<button disabled onclick="window.claims='))
+            assert collect(page, [], uid, True, account_only=True, confirmation_mode="blur") == ("account_diagnostic_complete","")
+            assert not gift_control_diagnostic(page, [], True)["button_enabled"]
             assert not page.locator("#result").inner_text()
             print("Offline guarded browser adapter tests passed. No store requests.")
         finally:
