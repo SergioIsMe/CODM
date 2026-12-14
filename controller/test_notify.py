@@ -27,6 +27,12 @@ class Reports(unittest.TestCase):
         text, entities = report({"TEST_RESULT":"success","CLAIM_RESULT":"success","REWARD_STATUS":"claimed","REWARD_NAME":"Daily Gift"},PACK)
         self.assertIn("редкость не определена",text)
         self.assertEqual(entities,[])
+    def test_reminder_never_claims_success(self):
+        text, entities = report({"TEST_RESULT":"success","REMINDER_ONLY":"true","CLAIM_RESULT":"skipped"},PACK)
+        self.assertIn("Автоматическое получение приостановлено",text)
+        self.assertIn("вручную",text)
+        self.assertIn("не подтверждено",text)
+        self.assertEqual(entities,[])
     def test_preview_and_failure(self):
         text, entities = report({"TEST_RESULT":"success","TEST_ONLY":"true"},PACK)
         self.assertEqual(len(entities),3)
