@@ -131,6 +131,54 @@ def profile_visible(page):
         section = section.locator("..")
     return False
 
+def masked_profile_matches(page, player_id):
+    """Compare only a visible masked Player ID in the account section."""
+    field, section = account_scope(page)
+    if field is None or section is None:
+        return False
+    for _ in range(5):
+        if section.evaluate("(e) => ['BODY','HTML'].includes(e.tagName)"):
+            break
+        if len(editable_inputs(section)) != 1:
+            break
+        if len(visible(section.get_by_text(ACCOUNT_HEADING))) != 1:
+            break
+        if visible(section.get_by_text("CHOOSE A PRODUCT", exact=True)):
+            break
+        body = section.inner_text(timeout=2000)
+        if PROFILE_LEVEL.search(body) and PROFILE_RANK.search(body):
+            masks = re.findall(r"\bPlayer ID\s*:\s*\*{2,}([A-Za-z0-9_-]+)\b", body, re.I)
+            if len(masks) == 1:
+                suffix = masks[0]
+                return len(suffix) >= 3 and len(suffix) < len(player_id) and player_id.endswith(suffix)
+            if len(masks) > 1:
+                return False
+        section = section.locator("..")
+    return False
+
+def account_identity_facts(page, player_id):
+    fields = visible(page.locator(KNOWN_PLAYER))
+    if not fields:
+        # Synthetic legacy layout or an account form with an accessible label.
+        try:
+            fields = [player_field(page)]
+        except Stop:
+            fields = []
+    return {
+        "masked_profile_matches": masked_profile_matches(page, player_id),
+        "field_value_matches": len(fields) == 1 and fields[0].input_value() == player_id,
+        "native_field_valid": len(fields) == 1 and fields[0].evaluate("e => e.validity.valid"),
+        "native_min_length_present": len(fields) == 1 and fields[0].evaluate("e => e.minLength > 0"),
+        "configured_value_meets_min_length": len(fields) == 1 and fields[0].evaluate("(e, length) => e.minLength <= length", len(player_id)),
+    }
+
+def require_account_identity(page, player_id):
+    facts = account_identity_facts(page, player_id)
+    if not facts["native_field_valid"] or not facts["configured_value_meets_min_length"]:
+        raise Stop("account_input_invalid")
+    if not facts["masked_profile_matches"] or not facts["field_value_matches"]:
+        raise Stop("account_identity_unconfirmed")
+
 def json_profile_signals(payload, player_id):
     # Inspect only known schema indicators; never return or log actual values.
     # A profile-shaped object is evidence, not proof of successful validation.
@@ -324,7 +372,7 @@ def click_account_heading(page, restrictions, offline=False):
     check(page, restrictions, offline)
 
 def collect(page, restrictions, player_id, offline=False, account_only=False, input_mode="fill", confirmation_mode="enter"):
-    if confirmation_mode not in ("enter", "click_heading", "blur") or (confirmation_mode != "enter" and not account_only):
+    if confirmation_mode not in ("enter", "click_heading", "blur") or (confirmation_mode == "click_heading" and not account_only) or (not offline and not account_only and confirmation_mode != "blur"):
         raise Stop("confirmation_mode_invalid")
     check(page, restrictions, offline)
     card, reward = daily_card(page)
@@ -380,6 +428,8 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
         if observer is not None:
             observer.report(player_id, restrictions)
         account_diagnostic(page, player_id, "after")
+        for key, value in account_identity_facts(page, player_id).items():
+            print("Account identity diagnostic: " + key + "=" + str(value), flush=True)
         print("Account diagnostic: existing profile check passed=" + str(profile_confirmed), flush=True)
         print("Account diagnostic complete. No gift requested.", flush=True)
         return "account_diagnostic_complete", ""
@@ -389,6 +439,11 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
         raise Stop("account_confirmation_unverified")
     if player_field(page).input_value() != player_id:
         raise Stop("account_confirmation_unverified")
+    if confirmation_mode == "blur":
+        facts = account_identity_facts(page, player_id)
+        for key, value in facts.items():
+            print("Account identity check: " + key + "=" + str(value), flush=True)
+        require_account_identity(page, player_id)
     if not offline:
         print("Stage: account confirmation verified", flush=True)
     card, reward = daily_card(page)
@@ -398,6 +453,8 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
     if not button.is_enabled():
         raise Stop("unconfirmed")
     check(page, restrictions, offline)
+    if confirmation_mode == "blur":
+        require_account_identity(page, player_id)
     # Exactly one user-facing claim interaction. No second confirmation or retry.
     if not offline:
         print("Stage: requesting one free daily gift", flush=True)
@@ -606,11 +663,26 @@ def self_test():
             assert collect(page, [], "TESTPLAYER", True, account_only=True, confirmation_mode="blur") == ("account_diagnostic_complete","")
             assert page.locator("#profile").is_visible()
             assert not page.locator("#result").inner_text()
+            # A visible profile alone is insufficient. Verify its masked suffix and
+            # the browser's own validation state before clicking the free gift.
+            page.set_content(blur_layout)
             try:
                 collect(page, [], "TESTPLAYER", True, confirmation_mode="blur")
-                raise AssertionError("Diagnostic-only mode accepted for live claim")
+                raise AssertionError("Wrong profile accepted")
             except Stop as e:
-                assert str(e) == "confirmation_mode_invalid"
+                assert str(e) == "account_identity_unconfirmed"
+            assert not page.locator("#result").inner_text()
+            matching_layout = blur_layout.replace("***ABC", "***YER")
+            page.set_content(matching_layout)
+            assert collect(page, [], "TESTPLAYER", True, confirmation_mode="blur") == ("claimed","Legendary Secret Cache")
+            invalid_layout = matching_layout.replace('<input type="text" onblur=', '<input type="text" minlength="30" onblur=')
+            page.set_content(invalid_layout)
+            try:
+                collect(page, [], "TESTPLAYER", True, confirmation_mode="blur")
+                raise AssertionError("Invalid account input accepted")
+            except Stop as e:
+                assert str(e) == "account_input_invalid"
+            assert not page.locator("#result").inner_text()
             print("Offline guarded browser adapter tests passed. No store requests.")
         finally:
             context.close()
