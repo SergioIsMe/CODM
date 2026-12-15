@@ -884,6 +884,8 @@ def self_test():
             except Stop as e:
                 assert str(e) == "age_prompt_unrecognized"
             page.set_content(gate.replace("Are you 18 or older?", "Age verification: are you aged 18 years or older?").replace(">Yes</button>", ">Continue</button>") + template)
+            # set_content preserves window globals from earlier synthetic claims.
+            claims_before = page.evaluate("Number(window.claims || 0)")
             try:
                 confirm_adult_prompt(page, [], authorized=True, offline=True)
                 raise AssertionError("Unrecognized gate accepted")
@@ -893,7 +895,7 @@ def self_test():
             assert page.get_by_role("button", name="Continue", exact=True).count() == 1
             assert page.locator("#result").count() == 1
             assert not page.locator("#result").inner_text(timeout=2000)
-            assert not page.evaluate("Boolean(window.claims)")
+            assert page.evaluate("Number(window.claims || 0)") == claims_before
             page.set_content(template)
             assert not confirm_adult_prompt(page, [], authorized=True, offline=True)
             print("Offline guarded browser adapter tests passed. No store requests.")
