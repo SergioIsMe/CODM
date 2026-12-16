@@ -171,6 +171,63 @@ def daily_card(page):
             return card, tiers[0].title() + " Secret Cache"
     raise Stop("unconfirmed")
 
+def observe_gift_wrapper(candidate, core):
+    """Read only fixed UI signals and bounded DOM structure, never account text."""
+    # Restrict output to known UI vocabulary. Unknown text stays redacted.
+    # A global match is evidence about rendering, not permission to click.
+    data = candidate.evaluate("""(root, core) => {
+        const visible = e => !!e && e.getClientRects().length > 0 &&
+            getComputedStyle(e).visibility !== 'hidden' && getComputedStyle(e).display !== 'none';
+        const norm = t => (t || '').replace(/\\s+/g, ' ').trim();
+        const tag = e => ['DIV','SPAN','P','BUTTON','A','INPUT','SECTION','ARTICLE','LABEL','H2','H3','IMG','SVG'].includes(e.tagName) ? e.tagName : 'OTHER';
+        const role = e => ['button','link','status','alert','presentation','img'].includes(e.getAttribute('role')) ? e.getAttribute('role') : (e.hasAttribute('role') ? 'other' : 'none');
+        const known = [
+            ['claim_gift', /^claim gift$/i], ['free', /^free(?: gift)?$/i],
+            ['zero_price', /^(?:[$£€]\\s*0(?:[.,]00)?|0(?:[.,]00)?\\s*[$£€])$/i],
+            ['already_claimed', /^(?:already claimed|daily gift already claimed|claimed)$/i],
+            ['timer', /^(?:\\d{1,2}:){1,2}\\d{2}$/],
+            ['reset', /^(?:resets? in|time remaining|next reward|next gift|available in)(?:\\s+.*)?$/i],
+            ['unavailable', /^(?:unavailable|not available|sold out|out of stock|expired|coming soon|disabled)$/i],
+            ['login', /^(?:log in|login|sign in|enter your cod:m account)$/i],
+            ['limit', /^limit:\\s*1\\s*\\/\\s*day$/i],
+            ['reward', /^(?:\\d+\\s*[x×]\\s*)?(?:epic|legendary|mythic) secret cache$/i]
+        ];
+        const classify = t => {
+            const found = known.find(([_, re]) => re.test(t));
+            return found ? found[0] : 'unknown';
+        };
+        const fragments = [];
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let n;
+        while ((n = walker.nextNode()) && fragments.length < 24) {
+            const e = n.parentElement, t = norm(n.textContent);
+            if (!e || core.contains(e) || !t || !visible(e) || ['SCRIPT','STYLE'].includes(e.tagName)) continue;
+            fragments.push({kind: classify(t), tag: tag(e), length: Math.min(t.length, 500)});
+        }
+        const labels = [...root.querySelectorAll('*')].filter(e =>
+            visible(e) && /^claim gift$/i.test(norm(e.innerText)) &&
+            ![...e.children].some(c => /^claim gift$/i.test(norm(c.innerText))));
+        const chains = labels.slice(0, 3).map(e => {
+            const chain = [];
+            for (let x = e; x && root.contains(x) && chain.length < 6; x = x.parentElement) {
+                const style = getComputedStyle(x);
+                chain.push({tag:tag(x), role:role(x), disabled: x.matches(':disabled'),
+                    aria_disabled:x.getAttribute('aria-disabled') === 'true',
+                    inert:Boolean(x.closest('[inert]')), tabindex_present:x.hasAttribute('tabindex'),
+                    cursor_pointer:style.cursor === 'pointer', pointer_events_none:style.pointerEvents === 'none',
+                    native_control:x.matches('button, a, input[type=button], input[type=submit]'),
+                    inside_core:core.contains(x)});
+            }
+            return chain;
+        });
+        return {outside_fragments:fragments, label_chains:chains,
+            native_control_count:[...root.querySelectorAll('button,a,input,select,textarea')].filter(visible).length,
+            account_input_count:[...root.querySelectorAll('input')].filter(visible).length};
+    }""", core.element_handle(timeout=2000))
+    import json
+    print("Gift scope observation: " + json.dumps(data, ensure_ascii=True), flush=True)
+    return data
+
 def gift_action_scope(page, core):
     """Find the smallest safe wrapper containing the verified card and its action."""
     candidate = core
@@ -195,6 +252,8 @@ def gift_action_scope(page, core):
               + " claim_labels=" + str(len(claims)) + " already_markers=" + str(len(already))
               + " controls=" + str(len(controls)), flush=True)
         if not safe or not action_only:
+            # Preserve the stop. Only inspect the wrapper to explain it.
+            observe_gift_wrapper(candidate, core)
             raise Stop("gift_action_scope_unsafe")
         if len(claims) + len(already) > 1:
             raise Stop("gift_action_scope_ambiguous")
@@ -1104,6 +1163,17 @@ def self_test():
                 except Stop as e:
                     assert str(e) in ("gift_action_scope_unsafe", "gift_action_scope_ambiguous")
                 assert page.evaluate("Number(window.claims || 0)") == claims_before
+            # Inspect unexpected sibling text and custom label without clicking.
+            observation_layout = split_card.replace('</p></div>\n        <button', '</p></div><p>FREE</p><p>PRIVATE_UNKNOWN_TEXT</p>\n        <button', 1)
+            page.set_content(observation_layout)
+            core, _ = daily_card(page)
+            wrapper = core.locator("..")
+            evidence = observe_gift_wrapper(wrapper, core)
+            assert any(x["kind"] == "free" for x in evidence["outside_fragments"])
+            assert any(x["kind"] == "unknown" for x in evidence["outside_fragments"])
+            assert "PRIVATE_UNKNOWN_TEXT" not in str(evidence)
+            assert evidence["label_chains"]
+            assert page.evaluate("Number(window.claims || 0)") == claims_before
             # A delayed storefront render is observed, not triggered by a claim.
             page.set_content(template.replace("<h2>DAILY GIFT</h2>", '<h2 id="delayed-gift" hidden>DAILY GIFT</h2>') + '<script>setTimeout(()=>document.querySelector("#delayed-gift").hidden=false,400)</script>')
             claims_before = page.evaluate("Number(window.claims || 0)")
