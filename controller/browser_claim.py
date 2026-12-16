@@ -178,7 +178,7 @@ def daily_card(page):
     raise Stop("unconfirmed")
 
 def daily_claimed_state(page, expected_reward=None):
-    """Recognize the observed claimed overlay, scoped to the daily gift."""
+    """Recognize an already-claimed daily gift before any action."""
     if visible(page.get_by_text(CONFIRM_GIFT_TEXT)):
         return False
     titles = visible(page.get_by_text(DAILY_TEXT))
@@ -194,19 +194,43 @@ def daily_claimed_state(page, expected_reward=None):
                 or visible(scope.get_by_text(re.compile(r"^(?:SEASONAL GIFT|CHOOSE A PRODUCT|ENTER YOUR COD:M ACCOUNT)$", re.I)))):
             return False
         markers = visible(scope.get_by_text(CLAIMED_TEXT))
-        refresh = visible(scope.get_by_text(REFRESH_TEXT))
         actions = visible(scope.get_by_text(CLAIM_TEXT))
-        # Screenshot shows CLAIMED on the overlay, a Claimed label and
-        # Refreshes: countdown. The live action must no longer be enabled.
-        if markers and (refresh or len(markers) >= 2):
+        # One exact CLAIMED label suffices; the timer is optional.
+        if markers:
             if any(gift_label_enabled(a) for a in actions):
                 return False
             tiers = {x.title() + " Secret Cache" for x in REWARD.findall(text)}
             if len(tiers) > 1 or (expected_reward and expected_reward != "Daily Gift"
-                    and expected_reward.endswith(" Secret Cache") and tiers != {expected_reward}):
+                    and expected_reward.endswith(" Secret Cache") and tiers and tiers != {expected_reward}):
                 return False
             return True
     return False
+
+def claimed_after_action(page, original_card, reward):
+    """Recognize CLAIMED in the gift we actually selected, even if its title disappears."""
+    if visible(page.get_by_text(CONFIRM_GIFT_TEXT)):
+        return False
+    if original_card is not None:
+        # Preserve the actual verified wrapper across in-place rendering.
+        # Do not treat a CLAIMED label on an unrelated seasonal gift as success.
+        found = original_card.evaluate("""root => {
+            if (!root.isConnected) return false;
+            const elements = [root, ...root.querySelectorAll('*')];
+            const visible = e => e.getClientRects().length > 0 &&
+                getComputedStyle(e).visibility === 'visible' &&
+                getComputedStyle(e).display !== 'none';
+            const text = e => (e.innerText || '').replace(/\\s+/g,' ').trim();
+            const status = elements.some(e => visible(e) && /^claimed$/i.test(text(e)));
+            const active = elements.some(e => visible(e) && /^claim gift$/i.test(text(e)) &&
+                !e.closest('[disabled],[aria-disabled="true"],[inert]') &&
+                getComputedStyle(e).pointerEvents !== 'none' &&
+                (e.closest('button,[role="button"],a,input') || getComputedStyle(e).cursor === 'pointer'));
+            return status && !active;
+        }""")
+        if found:
+            return True
+    # If the entire wrapper was replaced, match the current daily card instead.
+    return daily_claimed_state(page, reward)
 
 def wait_after_final_click(page, restrictions, offline=False):
     # Observe the page for five seconds before checking the claimed state.
@@ -926,6 +950,7 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
     card = gift_action_scope(page, card)
     if visible(card.get_by_text(ALREADY)):
         return "already", ""
+    original_card = card.element_handle(timeout=2000)
     button = exactly(card.get_by_text(CLAIM_TEXT))
     if not gift_label_enabled(button):
         raise Stop("gift_action_disabled")
@@ -973,8 +998,8 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
             check(page, restrictions, offline)
             if age_prompt_present(page):
                 raise Stop("age_confirmation_required")
-            if daily_claimed_state(page, reward):
-                print("Gift stage: CLAIMED status verified on daily gift card", flush=True)
+            if claimed_after_action(page, original_card, reward):
+                print("Gift stage: CLAIMED status verified for selected gift", flush=True)
                 return "claimed", reward
             if visible(page.get_by_text(ALREADY)):
                 return "already", ""
@@ -1409,6 +1434,13 @@ def self_test():
             claimed_card = '<section><div><h2>DAILY GIFT</h2><p>2× Legendary Secret Cache</p></div><div>CLAIMED</div><div>Claimed</div><p>Refreshes: 58m</p></section>'
             overlay_modal = modal.replace("document.querySelector('#result').textContent='Gift successfully claimed'", "document.querySelector('#result').parentElement.innerHTML='<h2>DAILY GIFT</h2><p>2× Legendary Secret Cache</p><div>CLAIMED</div><div>Claimed</div><p>Refreshes: 58m</p>'")
             page.set_content(opening.replace(modal, overlay_modal))
+            before = page.evaluate("Number(window.final_claims || 0)")
+            assert collect(page, [], "TESTPLAYER", True) == ("claimed", "Legendary Secret Cache")
+            assert page.evaluate("Number(window.final_claims || 0)") == before + 1
+            # The original gift wrapper can show only CLAIMED, with neither
+            # DAILY GIFT nor the refresh timer left visible.
+            simple_overlay = modal.replace("document.querySelector('#result').textContent='Gift successfully claimed'", "document.querySelector('#result').parentElement.innerHTML='<div>CLAIMED</div>'")
+            page.set_content(opening.replace(modal, simple_overlay))
             before = page.evaluate("Number(window.final_claims || 0)")
             assert collect(page, [], "TESTPLAYER", True) == ("claimed", "Legendary Secret Cache")
             assert page.evaluate("Number(window.final_claims || 0)") == before + 1
