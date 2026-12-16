@@ -95,7 +95,7 @@ def report(env, stickers):
         # The browser reports the item read from the daily gift confirmation.
         # Accept only a short single-line product label, not arbitrary output.
         safe_reward = " ".join(reward.split())
-        if not re.fullmatch(r"[\w .×+()'’&-]{1,80}", safe_reward) or re.search(r"\d{5,}", safe_reward):
+        if safe_reward == "Daily Gift" or not re.fullmatch(r"[\w .×+()'’&-]{1,80}", safe_reward) or re.search(r"\d{5,}", safe_reward):
             safe_reward = "Daily Gift (название не определено)"
         text += " " + safe_reward
         text += "\nПодтверждено получений: 1\nДоставка: проверь игровую почту."

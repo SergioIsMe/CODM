@@ -1,8 +1,25 @@
-name: Manual browser gift claim
+name: Browser gift claim
 on:
   push:
     branches: [master]
     paths: ['controller/browser_claim.py', '.github/workflows/browser-claim.yml']
+  workflow_call:
+    inputs:
+      manual_claim:
+        type: boolean
+        default: false
+      account_diagnostic:
+        type: boolean
+        default: false
+      adult_confirmed:
+        type: boolean
+        default: false
+      input_mode:
+        type: string
+        default: fill
+      notifications_enabled:
+        type: boolean
+        default: true
   workflow_dispatch:
     inputs:
       manual_claim:
@@ -17,6 +34,10 @@ on:
         description: 'I am at least 18 and authorize truthful confirmation in the store'
         type: boolean
         default: false
+      notifications_enabled:
+        description: 'Send Telegram result'
+        type: boolean
+        default: true
       input_mode:
         description: 'Player ID entry: fill (paste-like) or typing (key events)'
         type: choice
@@ -70,7 +91,7 @@ jobs:
           CODM_ADULT_CONFIRMED: ${{ inputs.adult_confirmed }}
         run: python controller/browser_claim.py --account-diagnostic --input-mode "$INPUT_MODE" --confirmation-mode blur
       - name: Manual authorized browser claim
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.manual_claim && !inputs.account_diagnostic && vars.CODM_BROWSER_CLAIM_ALLOWED == 'true' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.manual_claim && inputs.adult_confirmed && !inputs.account_diagnostic && vars.CODM_BROWSER_CLAIM_ALLOWED == 'true' }}
         id: claim
         env:
           CODM_BROWSER_CLAIM_ALLOWED: ${{ vars.CODM_BROWSER_CLAIM_ALLOWED }}
@@ -81,7 +102,7 @@ jobs:
           CODM_ADULT_CONFIRMED: ${{ inputs.adult_confirmed }}
         run: python controller/browser_claim.py --live --input-mode "$INPUT_MODE" --confirmation-mode blur
       - name: Send private result
-        if: ${{ always() && !cancelled() && steps.claim.outcome != 'skipped' && steps.claim.outcome != '' }}
+        if: ${{ always() && !cancelled() && inputs.notifications_enabled && steps.claim.outcome != 'skipped' && steps.claim.outcome != '' }}
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}

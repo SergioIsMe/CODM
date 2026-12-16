@@ -2,8 +2,6 @@ name: CODM AUTO GIFT
 on:
   push:
     paths: ['index.ts', 'index.test.ts', 'controller/**', '.github/workflows/claim.yml']
-  schedule:
-    - cron: "30 6 * * *"
   workflow_dispatch:
     inputs:
       telegram_test:
@@ -11,7 +9,7 @@ on:
         type: boolean
         default: false
       notifications_enabled:
-        description: 'Send daily gift reminder to Telegram'
+        description: 'Send collection result to Telegram'
         type: boolean
         default: true
       controller_dispatch:
@@ -38,10 +36,21 @@ jobs:
         run: bun test
       - name: Test Telegram report formatting
         run: python3 -m unittest discover -s controller -p 'test_notify.py'
+  collect:
+    needs: test
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.controller_dispatch && !inputs.telegram_test && vars.AUTO_COLLECT_CONTROLLER == 'true' && vars.CODM_BROWSER_CLAIM_ALLOWED == 'true' }}
+    uses: ./.github/workflows/browser-claim.yml
+    with:
+      manual_claim: true
+      account_diagnostic: false
+      adult_confirmed: true
+      input_mode: fill
+      notifications_enabled: ${{ inputs.notifications_enabled }}
+    secrets: inherit
   notify:
-    name: Telegram notification
-    needs: [test]
-    if: ${{ always() && !cancelled() && github.event_name != 'push' && (inputs.telegram_test || ((github.event_name != 'schedule' || vars.AUTO_COLLECT_CONTROLLER != 'true') && (!inputs.controller_dispatch || vars.AUTO_COLLECT_CONTROLLER == 'true') && (github.event_name != 'workflow_dispatch' || inputs.notifications_enabled))) }}
+    name: Telegram test or failed preflight
+    needs: test
+    if: ${{ always() && !cancelled() && github.event_name == 'workflow_dispatch' && (inputs.telegram_test || (inputs.controller_dispatch && inputs.notifications_enabled && needs.test.result != 'success')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -55,7 +64,6 @@ jobs:
           TEST_ONLY: ${{ inputs.telegram_test }}
           TEST_RESULT: ${{ needs.test.result }}
           CLAIM_RESULT: 'skipped'
-          REMINDER_ONLY: 'true'
           REWARD_STATUS: 'unconfirmed'
           REWARD_NAME: ''
           CODM_EMOJI_ORDER: ${{ vars.CODM_EMOJI_ORDER }}

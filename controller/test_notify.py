@@ -25,7 +25,7 @@ class Reports(unittest.TestCase):
         self.assertEqual(utf16len("✅🟠"),3)
     def test_unknown_reward(self):
         text, entities = report({"TEST_RESULT":"success","CLAIM_RESULT":"success","REWARD_STATUS":"claimed","REWARD_NAME":"Daily Gift"},PACK)
-        self.assertIn("редкость не определена",text)
+        self.assertIn("название не определено",text)
         self.assertEqual(entities,[])
     def test_reminder_never_claims_success(self):
         text, entities = report({"TEST_RESULT":"success","REMINDER_ONLY":"true","CLAIM_RESULT":"skipped"},PACK)

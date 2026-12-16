@@ -18,6 +18,10 @@ test("only configured private owner may control settings", () => {
 });
 test("menu explicitly toggles collection and notifications", () => {
   const s={enabled:0,notifications:1,collect_time:"08:30",last_day:null,dispatch_status:"not_started"};
+  expect(menu(s).text).toContain("Режим: автосбор · 🔴 выключен");
+  expect(menu({...s,enabled:1}).text).toContain("Режим: автосбор · 🟢 включён");
+  expect(menu(s).text).not.toMatch(/v\d|Расписание:|напоминани/i);
+  expect(menu(s,"time").text).toContain("Время автосбора:");
   expect(menu(s).reply_markup.inline_keyboard[0][0].callback_data).toBe("enable:1");
   expect(menu({...s,enabled:1}).reply_markup.inline_keyboard[0][0].callback_data).toBe("enable:0");
   expect(menu(s,"notify").reply_markup.inline_keyboard[0][0].callback_data).toBe("notify:0");
