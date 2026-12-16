@@ -451,7 +451,53 @@ def account_diagnostic(page, player_id, stage):
 def gift_control_diagnostic(page, restrictions, offline=False):
     """Inspect the normal free gift control, without submitting or altering anything."""
     check(page, restrictions, offline)
-    card, _ = daily_card(page)
+    print("Gift control stage: inspect post-login storefront", flush=True)
+    # The public gift card can change after login. Report the reason a strict
+    # card check fails, without weakening the rules used to actually claim.
+    labels = visible(page.get_by_text("DAILY GIFT", exact=True))
+    print("Gift control diagnostic: daily_gift_labels=" + str(len(labels)), flush=True)
+    print("Gift control diagnostic: global_claim_labels=" + str(len(visible(page.get_by_text("CLAIM GIFT", exact=True)))), flush=True)
+    print("Gift control diagnostic: global_already_markers=" + str(len(visible(page.get_by_text(ALREADY)))), flush=True)
+    if len(labels) != 1:
+        raise Stop("gift_diagnostic_missing_heading" if not labels else "gift_diagnostic_ambiguous_heading")
+    candidate = labels[0]
+    found_limit = False
+    for depth in range(1, 11):
+        candidate = candidate.locator("..")
+        if candidate.evaluate("e => ['BODY','HTML'].includes(e.tagName)"):
+            break
+        limit_count = len(visible(candidate.get_by_text(LIMIT)))
+        if not limit_count:
+            continue
+        found_limit = True
+        text = candidate.inner_text(timeout=2000)
+        facts = {
+            "card_depth": depth,
+            "card_daily_labels": len(visible(candidate.get_by_text("DAILY GIFT", exact=True))),
+            "card_limit_count": limit_count,
+            "card_paid_marker": bool(PRICE.search(text)),
+            "card_known_reward_count": len(REWARD.findall(text)),
+            "card_claim_labels": len(visible(candidate.get_by_text("CLAIM GIFT", exact=True))),
+            "card_already_markers": len(visible(candidate.get_by_text(ALREADY))),
+        }
+        for key, value in facts.items():
+            print("Gift control diagnostic: " + key + "=" + str(value), flush=True)
+        if facts["card_daily_labels"] != 1:
+            raise Stop("gift_diagnostic_ambiguous_card")
+        if facts["card_paid_marker"]:
+            raise Stop("gift_diagnostic_paid_marker")
+        if facts["card_known_reward_count"] != 1:
+            raise Stop("gift_diagnostic_reward_unrecognized")
+        break
+    if not found_limit:
+        raise Stop("gift_diagnostic_daily_limit_missing")
+    try:
+        card, _ = daily_card(page)
+    except Stop as e:
+        if str(e) != "unconfirmed":
+            raise
+        raise Stop("gift_diagnostic_strict_card_unconfirmed") from None
+    print("Gift control stage: strict gift card verified", flush=True)
     buttons = visible(card.get_by_text("CLAIM GIFT", exact=True))
     facts = {"already_claimed_marker": bool(visible(card.get_by_text(ALREADY))),
              "claim_label_count": len(buttons),
@@ -463,7 +509,13 @@ def gift_control_diagnostic(page, restrictions, offline=False):
     if len(buttons) == 1:
         label = buttons[0]
         # Read the actual control's native/ARIA state; never invoke any handlers.
-        field = player_field(page)
+        print("Gift control stage: inspect button and UID form association", flush=True)
+        try:
+            field = player_field(page)
+        except Stop as e:
+            if str(e) != "account_form_unverified":
+                raise
+            raise Stop("gift_diagnostic_uid_field_unverified") from None
         facts.update(label.evaluate("""(e, uid) => {
             const b = e.closest('button, input[type="submit"], input[type="button"], [role="button"], a') || e;
             return {
@@ -581,7 +633,18 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
             print("Account identity diagnostic: " + key + "=" + str(value), flush=True)
         print("Account diagnostic: existing profile check passed=" + str(profile_confirmed), flush=True)
         if profile_confirmed:
-            gift_control_diagnostic(page, restrictions, offline)
+            try:
+                gift_control_diagnostic(page, restrictions, offline)
+            except Stop:
+                raise
+            except Error as e:
+                # Never emit exception messages, URLs, selectors with user data,
+                # or page text. Keep only the safe exception type.
+                print("Gift control diagnostic exception type: " + type(e).__name__, flush=True)
+                raise Stop("gift_diagnostic_browser_error") from None
+            except Exception as e:
+                print("Gift control diagnostic exception type: " + type(e).__name__, flush=True)
+                raise Stop("gift_diagnostic_internal_error") from None
         print("Account diagnostic complete. No gift requested.", flush=True)
         return "account_diagnostic_complete", ""
     if not profile_confirmed:
@@ -936,6 +999,22 @@ def self_test():
                 assert page.evaluate("Number(window.claims || 0)") == claims_before
             page.set_content(template)
             assert not confirm_adult_prompt(page, [], authorized=True, offline=True)
+            # Changed gift state after login must produce an actionable code
+            # and must never cause a click or relax the strict claim checks.
+            for altered, expected in (
+                (template.replace("DAILY GIFT", "DAILY REWARD"), "gift_diagnostic_missing_heading"),
+                (template.replace("Limit: 1 /day", "Limit: 2 /day"), "gift_diagnostic_daily_limit_missing"),
+                (template.replace("2× Legendary Secret Cache", "Mystery Reward"), "gift_diagnostic_reward_unrecognized"),
+                (template.replace("2× Legendary Secret Cache", "2× Legendary Secret Cache £0.99"), "gift_diagnostic_paid_marker"),
+            ):
+                page.set_content(altered)
+                claims_before = page.evaluate("Number(window.claims || 0)")
+                try:
+                    gift_control_diagnostic(page, [], True)
+                    raise AssertionError("Unverified gift card accepted")
+                except Stop as e:
+                    assert str(e) == expected
+                assert page.evaluate("Number(window.claims || 0)") == claims_before
             print("Offline guarded browser adapter tests passed. No store requests.")
         finally:
             context.close()
