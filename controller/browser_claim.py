@@ -24,6 +24,8 @@ REWARD = re.compile(r"\b(?:\d+\s*[x×]\s*)?(Epic|Legendary|Mythic) Secret Cache\
 DAILY_TEXT = re.compile(r"^\s*DAILY\s+GIFT\s*$", re.I)
 CLAIM_TEXT = re.compile(r"^\s*CLAIM\s+GIFT\s*$", re.I)
 CONFIRM_GIFT_TEXT = re.compile(r"^You are about to claim your Gift[.!]?$", re.I)
+CLAIMED_TEXT = re.compile(r"^\s*CLAIMED\s*$", re.I)
+REFRESH_TEXT = re.compile(r"^\s*Refreshes:\s*\d+\s*[dhms](?:\s*\d+\s*[dhms])*\s*$", re.I)
 LIMIT = re.compile(r"^Limit:\s*1\s*/\s*day$", re.I)
 PRICE = re.compile(r"[£€$]\s*\d|\b(?:buy now|checkout|payment method|cod points|CP)\b", re.I)
 VERIFIED = re.compile(r"^(?:player(?: id)?|account) (?:is )?verified$", re.I)
@@ -174,6 +176,47 @@ def daily_card(page):
             reward = tiers[0].title() + " Secret Cache" if len(set(t.lower() for t in tiers)) == 1 else "Daily Gift"
             return card, reward
     raise Stop("unconfirmed")
+
+def daily_claimed_state(page, expected_reward=None):
+    """Recognize the observed claimed overlay, scoped to the daily gift."""
+    if visible(page.get_by_text(CONFIRM_GIFT_TEXT)):
+        return False
+    titles = visible(page.get_by_text(DAILY_TEXT))
+    if len(titles) != 1:
+        return False
+    scope = titles[0]
+    for _ in range(10):
+        scope = scope.locator("..")
+        if scope.evaluate("e => ['BODY','HTML','MAIN'].includes(e.tagName)"):
+            break
+        text = scope.inner_text(timeout=2000)
+        if (len(visible(scope.get_by_text(DAILY_TEXT))) != 1 or PRICE.search(text)
+                or visible(scope.get_by_text(re.compile(r"^(?:SEASONAL GIFT|CHOOSE A PRODUCT|ENTER YOUR COD:M ACCOUNT)$", re.I)))):
+            return False
+        markers = visible(scope.get_by_text(CLAIMED_TEXT))
+        refresh = visible(scope.get_by_text(REFRESH_TEXT))
+        actions = visible(scope.get_by_text(CLAIM_TEXT))
+        # Screenshot shows CLAIMED on the overlay, a Claimed label and
+        # Refreshes: countdown. The live action must no longer be enabled.
+        if markers and (refresh or len(markers) >= 2):
+            if any(gift_label_enabled(a) for a in actions):
+                return False
+            tiers = {x.title() + " Secret Cache" for x in REWARD.findall(text)}
+            if len(tiers) > 1 or (expected_reward and expected_reward != "Daily Gift"
+                    and expected_reward.endswith(" Secret Cache") and tiers != {expected_reward}):
+                return False
+            return True
+    return False
+
+def wait_after_final_click(page, restrictions, offline=False):
+    # Observe the page for five seconds before checking the claimed state.
+    # Offline fixtures need no real-store delay.
+    for _ in range(0 if offline else 20):
+        check(page, restrictions, offline)
+        if age_prompt_present(page):
+            raise Stop("age_confirmation_required")
+        page.wait_for_timeout(250)
+    check(page, restrictions, offline)
 
 def observe_gift_wrapper(candidate, core):
     """Read only fixed UI signals and bounded DOM structure, never account text."""
@@ -649,7 +692,7 @@ def wait_for_gift_after_profile(page, restrictions, offline=False, max_wait_ms=1
         headings = len(visible(page.get_by_text(DAILY_TEXT)))
         claims = len(visible(page.get_by_text(CLAIM_TEXT)))
         already = len(visible(page.get_by_text(ALREADY)))
-        if headings == 1 and (claims > 0 or already > 0):
+        if headings == 1 and (claims > 0 or already > 0 or daily_claimed_state(page)):
             ready = True
             break
         if (time.monotonic() - started) * 1000 >= max_wait_ms:
@@ -847,6 +890,9 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
             try:
                 if not offline:
                     wait_for_gift_after_profile(page, restrictions)
+                if daily_claimed_state(page):
+                    print("Gift stage: daily gift already claimed; no action", flush=True)
+                    return "already", ""
                 gift_control_diagnostic(page, restrictions, offline)
             except Stop:
                 raise
@@ -873,6 +919,9 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
     if not offline:
         print("Stage: account profile detected", flush=True)
         wait_for_gift_after_profile(page, restrictions)
+    if daily_claimed_state(page):
+        print("Gift stage: daily gift already claimed before action", flush=True)
+        return "already", ""
     card, reward = daily_card(page)
     card = gift_action_scope(page, card)
     if visible(card.get_by_text(ALREADY)):
@@ -916,6 +965,7 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
                 final_action.click(timeout=5000)
                 confirmed = True
                 print("Gift stage: confirmation clicked once", flush=True)
+                wait_after_final_click(page, restrictions, offline)
                 break
         page.wait_for_timeout(500)
     if confirmed:
@@ -923,6 +973,9 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
             check(page, restrictions, offline)
             if age_prompt_present(page):
                 raise Stop("age_confirmation_required")
+            if daily_claimed_state(page, reward):
+                print("Gift stage: CLAIMED status verified on daily gift card", flush=True)
+                return "claimed", reward
             if visible(page.get_by_text(ALREADY)):
                 return "already", ""
             if visible(page.get_by_text(SUCCESS)):
@@ -1352,6 +1405,20 @@ def self_test():
                 except Stop as e:
                     assert str(e) in ("gift_confirmation_reward_mismatch", "gift_confirmation_unsafe", "gift_confirmation_action_unverified")
                 assert page.evaluate("Number(window.final_claims || 0)") == before
+            # Claimed overlay and refresh timer from the supplied screenshot.
+            claimed_card = '<section><div><h2>DAILY GIFT</h2><p>2× Legendary Secret Cache</p></div><div>CLAIMED</div><div>Claimed</div><p>Refreshes: 58m</p></section>'
+            overlay_modal = modal.replace("document.querySelector('#result').textContent='Gift successfully claimed'", "document.querySelector('#result').parentElement.innerHTML='<h2>DAILY GIFT</h2><p>2× Legendary Secret Cache</p><div>CLAIMED</div><div>Claimed</div><p>Refreshes: 58m</p>'")
+            page.set_content(opening.replace(modal, overlay_modal))
+            before = page.evaluate("Number(window.final_claims || 0)")
+            assert collect(page, [], "TESTPLAYER", True) == ("claimed", "Legendary Secret Cache")
+            assert page.evaluate("Number(window.final_claims || 0)") == before + 1
+            page.set_content(claimed_card)
+            assert daily_claimed_state(page, "Legendary Secret Cache")
+            assert not daily_claimed_state(page, "Epic Secret Cache")
+            page.set_content('<section><h2>DAILY GIFT</h2><p>Epic Secret Cache</p><button>CLAIM GIFT</button></section><section><h2>SEASONAL GIFT</h2><p>CLAIMED</p><p>Refreshes: 58m</p></section>')
+            assert not daily_claimed_state(page)
+            page.set_content(claimed_card.replace('<p>Refreshes: 58m</p>', '<p>Refreshes: 58m</p><button>CLAIM GIFT</button>'))
+            assert not daily_claimed_state(page)
             # A delayed storefront render is observed, not triggered by a claim.
             page.set_content(template.replace("<h2>DAILY GIFT</h2>", '<h2 id="delayed-gift" hidden>DAILY GIFT</h2>') + '<script>setTimeout(()=>document.querySelector("#delayed-gift").hidden=false,400)</script>')
             claims_before = page.evaluate("Number(window.claims || 0)")
