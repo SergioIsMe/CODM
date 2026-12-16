@@ -87,12 +87,17 @@ def report(env, stickers):
     elif env.get("CLAIM_RESULT") != "success":
         text += "❌ Сбор не подтверждён.\nНаграда не подтверждена. При необходимости останови автосбор."
     elif env.get("REWARD_STATUS") == "claimed":
-        text += "✅ Награда успешно запрошена\n\n"
+        text += "✅ Получение награды подтверждено магазином\n\n"
         reward = env.get("REWARD_NAME", "")
         tier = next((k for k in TIERS if reward == k + " Secret Cache"), None)
         icon = TIERS[tier][0] if tier else "🎁"
         text = add_icon(text, entities, icon, ids.get(tier))
-        text += " " + (reward if tier else "Daily Gift (редкость не определена)")
+        # The browser reports the item read from the daily gift confirmation.
+        # Accept only a short single-line product label, not arbitrary output.
+        safe_reward = " ".join(reward.split())
+        if not re.fullmatch(r"[\w .×+()'’&-]{1,80}", safe_reward) or re.search(r"\d{5,}", safe_reward):
+            safe_reward = "Daily Gift (название не определено)"
+        text += " " + safe_reward
         text += "\nПодтверждено получений: 1\nДоставка: проверь игровую почту."
     elif env.get("REWARD_STATUS") == "already":
         text += "ℹ️ Награда уже получена."
