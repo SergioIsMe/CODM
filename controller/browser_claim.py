@@ -23,6 +23,7 @@ PROFILE_RANK = re.compile(r"\bMP\s+Rank\s*:", re.I)
 REWARD = re.compile(r"\b(?:\d+\s*[x×]\s*)?(Epic|Legendary|Mythic) Secret Cache\b", re.I)
 DAILY_TEXT = re.compile(r"^\s*DAILY\s+GIFT\s*$", re.I)
 CLAIM_TEXT = re.compile(r"^\s*CLAIM\s+GIFT\s*$", re.I)
+CONFIRM_GIFT_TEXT = re.compile(r"^You are about to claim your Gift[.!]?$", re.I)
 LIMIT = re.compile(r"^Limit:\s*1\s*/\s*day$", re.I)
 PRICE = re.compile(r"[£€$]\s*\d|\b(?:buy now|checkout|payment method|cod points|CP)\b", re.I)
 VERIFIED = re.compile(r"^(?:player(?: id)?|account) (?:is )?verified$", re.I)
@@ -272,6 +273,58 @@ def gift_label_enabled(label):
         return Boolean(e.closest('button,[role="button"],a,input[type="button"],input[type="submit"]'))
             || style.cursor === 'pointer';
     }""")
+
+def gift_confirmation(page, expected_reward):
+    """Recognize the ordinary confirmation shown in the supplied store screenshot."""
+    prompts = visible(page.get_by_text(CONFIRM_GIFT_TEXT))
+    if not prompts:
+        return None
+    if len(prompts) != 1:
+        raise Stop("gift_confirmation_ambiguous")
+    scope = prompts[0]
+    for _ in range(10):
+        if scope.evaluate("e => ['BODY','HTML','MAIN'].includes(e.tagName)"):
+            break
+        titles = visible(scope.get_by_text(DAILY_TEXT))
+        labels = visible(scope.get_by_text(CLAIM_TEXT))
+        if titles and labels:
+            text = scope.inner_text(timeout=2000)
+            if len(titles) != 1 or PRICE.search(text) or len(visible(scope.get_by_text(CONFIRM_GIFT_TEXT))) != 1:
+                raise Stop("gift_confirmation_unsafe")
+            # CLAIM GIFT is both the modal heading and the action. Distinguish
+            # by actual interactive semantics, not by DOM tag or global order.
+            actions = [x for x in labels if gift_label_enabled(x)]
+            if len(actions) != 1:
+                raise Stop("gift_confirmation_action_unverified")
+            # Reject additional purchase controls or an unexpected second gift.
+            if visible(scope.get_by_text(re.compile(r"^(?:SEASONAL GIFT|CHOOSE A PRODUCT|BUY NOW|CHECKOUT)$", re.I))):
+                raise Stop("gift_confirmation_unsafe")
+            matches = REWARD.findall(text)
+            names = {x.title() + " Secret Cache" for x in matches}
+            if len(names) > 1:
+                raise Stop("gift_confirmation_reward_mismatch")
+            reward = next(iter(names), "Daily Gift")
+            if expected_reward != "Daily Gift" and reward != expected_reward:
+                raise Stop("gift_confirmation_reward_mismatch")
+            # For unfamiliar rewards, read only a short product description
+            # immediately adjacent to the unique DAILY GIFT label.
+            if reward == "Daily Gift":
+                title = titles[0]
+                for _ in range(3):
+                    parent = title.locator("..")
+                    if parent.evaluate("e => ['BODY','HTML','MAIN'].includes(e.tagName)"):
+                        break
+                    if visible(parent.get_by_text(CONFIRM_GIFT_TEXT)) or visible(parent.get_by_text(CLAIM_TEXT)):
+                        break
+                    value = " ".join(parent.inner_text(timeout=2000).split())
+                    value = re.sub(r"^DAILY\s+GIFT\s*", "", value, flags=re.I).strip()
+                    if value and value.casefold() != "daily gift" and len(value) <= 80 and re.fullmatch(r"[\w .×+()'’&-]+", value) and not re.search(r"\d{5,}", value):
+                        reward = value
+                        break
+                    title = parent
+            return actions[0], reward
+        scope = scope.locator("..")
+    raise Stop("gift_confirmation_unrecognized")
 
 def editable_inputs(scope):
     return [f for f in visible(scope.locator(ACCOUNT_INPUT)) if f.is_editable()]
@@ -830,20 +883,53 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
     check(page, restrictions, offline)
     if confirmation_mode == "blur":
         require_account_identity(page, player_id, gift_label=button)
-    # Exactly one user-facing claim interaction. No second confirmation or retry.
+    # One gift transaction: open the confirmation, then confirm it once.
+    # Never repeat the final action or use an API request to claim.
     if not offline:
         print("Stage: requesting one free daily gift", flush=True)
     if age_prompt_present(page):
         raise Stop("age_confirmation_required")
+    if visible(page.get_by_text(CONFIRM_GIFT_TEXT)):
+        raise Stop("gift_confirmation_preexisting")
     button.click(timeout=5000)
-    for _ in range(30):
+    print("Gift stage: initial action clicked", flush=True)
+    confirmed = False
+    for _ in range(40):
         check(page, restrictions, offline)
+        if age_prompt_present(page):
+            raise Stop("age_confirmation_required")
         if visible(page.get_by_text(ALREADY)):
             return "already", ""
         if visible(page.get_by_text(SUCCESS)):
             return "claimed", reward
+        if not confirmed:
+            modal = gift_confirmation(page, reward)
+            if modal is not None:
+                final_action, reward = modal
+                check(page, restrictions, offline)
+                if age_prompt_present(page):
+                    raise Stop("age_confirmation_required")
+                # Final action still must be visible and enabled. No forced click.
+                if not gift_label_enabled(final_action):
+                    raise Stop("gift_confirmation_action_unverified")
+                print("Gift stage: recognized daily gift confirmation", flush=True)
+                final_action.click(timeout=5000)
+                confirmed = True
+                print("Gift stage: confirmation clicked once", flush=True)
+                break
         page.wait_for_timeout(500)
-    raise Stop("unconfirmed")
+    if confirmed:
+        for _ in range(40):
+            check(page, restrictions, offline)
+            if age_prompt_present(page):
+                raise Stop("age_confirmation_required")
+            if visible(page.get_by_text(ALREADY)):
+                return "already", ""
+            if visible(page.get_by_text(SUCCESS)):
+                return "claimed", reward
+            page.wait_for_timeout(500)
+        raise Stop("gift_confirmation_result_unverified")
+    raise Stop("gift_initial_result_unverified")
 
 def live(probe=False, account_only=False, input_mode="fill", confirmation_mode="enter"):
     if os.environ.get("CODM_BROWSER_CLAIM_ALLOWED") != "true" or (not probe and os.environ.get("MANUAL_CLAIM") != "true"):
@@ -1243,6 +1329,29 @@ def self_test():
             assert "PRIVATE_UNKNOWN_TEXT" not in str(evidence)
             assert evidence["label_chains"]
             assert page.evaluate("Number(window.claims || 0)") == claims_before
+            # Screenshot-inspired two-stage flow: a title and final custom button
+            # share the exact CLAIM GIFT text. The background remains separate.
+            modal = """<section id="gift-modal" hidden role="dialog"><h2>CLAIM GIFT</h2>
+            <p>You are about to claim your Gift</p><div><h3>DAILY GIFT</h3><p>2× Legendary Secret Cache</p></div>
+            <button onclick="window.final_claims=(window.final_claims||0)+1;this.parentElement.hidden=true;document.querySelector('#result').textContent='Gift successfully claimed'">CLAIM GIFT</button></section>"""
+            opening = template.replace("window.claims=(window.claims||0)+1;document.querySelector('#result').textContent='Gift successfully claimed'", "window.opens=(window.opens||0)+1;document.querySelector('#gift-modal').hidden=false") + modal
+            page.set_content(opening)
+            before = page.evaluate("Number(window.final_claims || 0)")
+            assert collect(page, [], "TESTPLAYER", True) == ("claimed", "Legendary Secret Cache")
+            assert page.evaluate("Number(window.final_claims || 0)") == before + 1
+            for altered_modal in (
+                modal.replace("2× Legendary Secret Cache", "Mythic Secret Cache"),
+                modal.replace("2× Legendary Secret Cache", "2× Legendary Secret Cache £0.99"),
+                modal.replace("<button onclick=", "<button disabled onclick="),
+            ):
+                page.set_content(opening.replace(modal, altered_modal))
+                before = page.evaluate("Number(window.final_claims || 0)")
+                try:
+                    collect(page, [], "TESTPLAYER", True)
+                    raise AssertionError("Unsafe confirmation accepted")
+                except Stop as e:
+                    assert str(e) in ("gift_confirmation_reward_mismatch", "gift_confirmation_unsafe", "gift_confirmation_action_unverified")
+                assert page.evaluate("Number(window.final_claims || 0)") == before
             # A delayed storefront render is observed, not triggered by a claim.
             page.set_content(template.replace("<h2>DAILY GIFT</h2>", '<h2 id="delayed-gift" hidden>DAILY GIFT</h2>') + '<script>setTimeout(()=>document.querySelector("#delayed-gift").hidden=false,400)</script>')
             claims_before = page.evaluate("Number(window.claims || 0)")
