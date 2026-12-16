@@ -448,6 +448,35 @@ def account_diagnostic(page, player_id, stage):
     for name, value in facts.items():
         print("Account diagnostic " + stage + ": " + name + "=" + str(value), flush=True)
 
+def wait_for_gift_after_profile(page, restrictions, offline=False, max_wait_ms=10000, settle_ms=3000):
+    """Allow ordinary asynchronous rendering to finish; no reloads or retries."""
+    import time
+    started = time.monotonic()
+    print("Gift control stage: waiting for post-login rendering", flush=True)
+    # Give the page a short initial settling interval, while still honoring stops.
+    while (time.monotonic() - started) * 1000 < settle_ms:
+        check(page, restrictions, offline)
+        if age_prompt_present(page):
+            raise Stop("age_confirmation_required")
+        page.wait_for_timeout(250)
+    ready = False
+    while True:
+        check(page, restrictions, offline)
+        if age_prompt_present(page):
+            raise Stop("age_confirmation_required")
+        headings = len(visible(page.get_by_text("DAILY GIFT", exact=True)))
+        claims = len(visible(page.get_by_text("CLAIM GIFT", exact=True)))
+        already = len(visible(page.get_by_text(ALREADY)))
+        if headings == 1 and (claims > 0 or already > 0):
+            ready = True
+            break
+        if (time.monotonic() - started) * 1000 >= max_wait_ms:
+            break
+        page.wait_for_timeout(250)
+    print("Gift control diagnostic: render_wait_ms=" + str(round((time.monotonic() - started) * 1000)), flush=True)
+    print("Gift control diagnostic: render_ready=" + str(ready), flush=True)
+    return ready
+
 def gift_control_diagnostic(page, restrictions, offline=False):
     """Inspect the normal free gift control, without submitting or altering anything."""
     check(page, restrictions, offline)
@@ -634,6 +663,8 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
         print("Account diagnostic: existing profile check passed=" + str(profile_confirmed), flush=True)
         if profile_confirmed:
             try:
+                if not offline:
+                    wait_for_gift_after_profile(page, restrictions)
                 gift_control_diagnostic(page, restrictions, offline)
             except Stop:
                 raise
@@ -660,6 +691,7 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
         require_account_identity(page, player_id)
     if not offline:
         print("Stage: account confirmation verified", flush=True)
+        wait_for_gift_after_profile(page, restrictions)
     card, reward = daily_card(page)
     if visible(card.get_by_text(ALREADY)):
         return "already", ""
@@ -1015,6 +1047,19 @@ def self_test():
                 except Stop as e:
                     assert str(e) == expected
                 assert page.evaluate("Number(window.claims || 0)") == claims_before
+            # A delayed storefront render is observed, not triggered by a claim.
+            page.set_content(template.replace("<h2>DAILY GIFT</h2>", '<h2 id="delayed-gift" hidden>DAILY GIFT</h2>') + '<script>setTimeout(()=>document.querySelector("#delayed-gift").hidden=false,400)</script>')
+            claims_before = page.evaluate("Number(window.claims || 0)")
+            assert wait_for_gift_after_profile(page, [], True, max_wait_ms=1500, settle_ms=0)
+            assert page.evaluate("Number(window.claims || 0)") == claims_before
+            page.set_content(template.replace("DAILY GIFT", "DAILY REWARD"))
+            assert not wait_for_gift_after_profile(page, [], True, max_wait_ms=300, settle_ms=0)
+            assert page.evaluate("Number(window.claims || 0)") == claims_before
+            try:
+                wait_for_gift_after_profile(page, [403], True, max_wait_ms=300, settle_ms=0)
+                raise AssertionError("Restricted response ignored during render wait")
+            except Stop as e:
+                assert str(e) == "restricted"
             print("Offline guarded browser adapter tests passed. No store requests.")
         finally:
             context.close()
