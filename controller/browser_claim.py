@@ -21,6 +21,8 @@ MASKED_ID = re.compile(r"\bPlayer ID\s*:\s*\*{2,}[A-Za-z0-9_-]+", re.I)
 PROFILE_LEVEL = re.compile(r"\bLevel\s+\d+\b", re.I)
 PROFILE_RANK = re.compile(r"\bMP\s+Rank\s*:", re.I)
 REWARD = re.compile(r"\b(?:\d+\s*[x×]\s*)?(Epic|Legendary|Mythic) Secret Cache\b", re.I)
+DAILY_TEXT = re.compile(r"^\s*DAILY\s+GIFT\s*$", re.I)
+CLAIM_TEXT = re.compile(r"^\s*CLAIM\s+GIFT\s*$", re.I)
 LIMIT = re.compile(r"^Limit:\s*1\s*/\s*day$", re.I)
 PRICE = re.compile(r"[£€$]\s*\d|\b(?:buy now|checkout|payment method|cod points|CP)\b", re.I)
 VERIFIED = re.compile(r"^(?:player(?: id)?|account) (?:is )?verified$", re.I)
@@ -154,21 +156,22 @@ def confirm_adult_prompt(page, restrictions, authorized=False, offline=False):
     raise Stop("age_prompt_unrecognized")
 
 def daily_card(page):
-    label = exactly(page.get_by_text("DAILY GIFT", exact=True))
+    label = exactly(page.get_by_text(DAILY_TEXT))
     card = label
     for _ in range(10):
         card = card.locator("..")
+        if card.evaluate("e => ['BODY','HTML','MAIN'].includes(e.tagName)"):
+            break
         if visible(card.get_by_text(LIMIT)):
-            if len(visible(card.get_by_text("DAILY GIFT", exact=True))) != 1:
+            if len(visible(card.get_by_text(DAILY_TEXT))) != 1 or len(visible(card.get_by_text(LIMIT))) != 1:
                 raise Stop("unconfirmed")
             # Never act on a card that includes payment controls or currency prices.
             text = card.inner_text(timeout=2000)
             if PRICE.search(text):
                 raise Stop("unconfirmed")
             tiers = REWARD.findall(text)
-            if len(tiers) != 1:
-                raise Stop("unconfirmed")
-            return card, tiers[0].title() + " Secret Cache"
+            reward = tiers[0].title() + " Secret Cache" if len(set(t.lower() for t in tiers)) == 1 else "Daily Gift"
+            return card, reward
     raise Stop("unconfirmed")
 
 def observe_gift_wrapper(candidate, core):
@@ -229,40 +232,46 @@ def observe_gift_wrapper(candidate, core):
     return data
 
 def gift_action_scope(page, core):
-    """Find the smallest safe wrapper containing the verified card and its action."""
+    """Use the nearest shared wrapper with the daily gift and its visible action."""
     candidate = core
-    core_text = " ".join(core.inner_text(timeout=2000).split())
-    for depth in range(7):
+    for depth in range(10):
         if candidate.evaluate("e => ['BODY','HTML','MAIN'].includes(e.tagName)"):
             break
         text = " ".join(candidate.inner_text(timeout=2000).split())
-        claims = visible(candidate.get_by_text("CLAIM GIFT", exact=True))
+        claims = visible(candidate.get_by_text(CLAIM_TEXT))
         already = visible(candidate.get_by_text(ALREADY))
-        safe = (len(visible(candidate.get_by_text("DAILY GIFT", exact=True))) == 1
+        safe = (len(visible(candidate.get_by_text(DAILY_TEXT))) == 1
                 and len(visible(candidate.get_by_text(LIMIT))) == 1
-                and len(REWARD.findall(text)) == 1 and not PRICE.search(text))
-        # At expanded levels, the only new visible text may be the action
-        # label itself. Never include a separate product or unrelated control.
-        outside = text.replace(core_text, "", 1).strip() if core_text in text else None
-        action_only = depth == 0 or (outside is not None and (
-            not outside or outside == "CLAIM GIFT" or bool(ALREADY.fullmatch(outside))))
-        controls = visible(candidate.locator('button, [role="button"], a, input, select, textarea'))
-        print("Gift scope diagnostic: depth=" + str(depth)
-              + " safe_card=" + str(safe) + " action_only=" + str(action_only)
-              + " claim_labels=" + str(len(claims)) + " already_markers=" + str(len(already))
-              + " controls=" + str(len(controls)), flush=True)
-        if not safe or not action_only:
-            # Preserve the stop. Only inspect the wrapper to explain it.
-            observe_gift_wrapper(candidate, core)
+                and not PRICE.search(text)
+                and not visible(candidate.get_by_text(re.compile(r"^(?:CHOOSE A PRODUCT|SEASONAL GIFT|ENTER YOUR COD:M ACCOUNT)$", re.I))))
+        print("Gift scope diagnostic: depth=" + str(depth) + " safe_card=" + str(safe)
+              + " claim_labels=" + str(len(claims)) + " already_markers=" + str(len(already)), flush=True)
+        if not safe:
             raise Stop("gift_action_scope_unsafe")
         if len(claims) + len(already) > 1:
             raise Stop("gift_action_scope_ambiguous")
         if len(claims) + len(already) == 1:
+            # Other prose is not a blocker. Unrelated interactive controls are.
+            controls = visible(candidate.locator('button, [role="button"], a, input, select, textarea'))
             if depth > 0 and len(controls) > 1:
+                raise Stop("gift_action_scope_ambiguous")
+            if claims and controls and not claims[0].evaluate(
+                "(e, root) => [...root.querySelectorAll('button,[role=button],a,input,select,textarea')].filter(x=>x.getClientRects().length && getComputedStyle(x).visibility !== 'hidden').every(x=>x.contains(e)||e.contains(x))",
+                candidate.element_handle(timeout=2000)):
                 raise Stop("gift_action_scope_ambiguous")
             return candidate
         candidate = candidate.locator("..")
     raise Stop("gift_action_scope_missing")
+
+def gift_label_enabled(label):
+    # Native and custom controls are supported without force clicks.
+    return label.is_enabled() and label.evaluate("""e => {
+        if (e.closest('[disabled],[aria-disabled="true"],[inert]')) return false;
+        const style = getComputedStyle(e);
+        if (style.pointerEvents === 'none') return false;
+        return Boolean(e.closest('button,[role="button"],a,input[type="button"],input[type="submit"]'))
+            || style.cursor === 'pointer';
+    }""")
 
 def editable_inputs(scope):
     return [f for f in visible(scope.locator(ACCOUNT_INPUT)) if f.is_editable()]
@@ -557,8 +566,8 @@ def wait_for_gift_after_profile(page, restrictions, offline=False, max_wait_ms=1
         check(page, restrictions, offline)
         if age_prompt_present(page):
             raise Stop("age_confirmation_required")
-        headings = len(visible(page.get_by_text("DAILY GIFT", exact=True)))
-        claims = len(visible(page.get_by_text("CLAIM GIFT", exact=True)))
+        headings = len(visible(page.get_by_text(DAILY_TEXT)))
+        claims = len(visible(page.get_by_text(CLAIM_TEXT)))
         already = len(visible(page.get_by_text(ALREADY)))
         if headings == 1 and (claims > 0 or already > 0):
             ready = True
@@ -576,9 +585,9 @@ def gift_control_diagnostic(page, restrictions, offline=False):
     print("Gift control stage: inspect post-login storefront", flush=True)
     # The public gift card can change after login. Report the reason a strict
     # card check fails, without weakening the rules used to actually claim.
-    labels = visible(page.get_by_text("DAILY GIFT", exact=True))
+    labels = visible(page.get_by_text(DAILY_TEXT))
     print("Gift control diagnostic: daily_gift_labels=" + str(len(labels)), flush=True)
-    print("Gift control diagnostic: global_claim_labels=" + str(len(visible(page.get_by_text("CLAIM GIFT", exact=True)))), flush=True)
+    print("Gift control diagnostic: global_claim_labels=" + str(len(visible(page.get_by_text(CLAIM_TEXT)))), flush=True)
     print("Gift control diagnostic: global_already_markers=" + str(len(visible(page.get_by_text(ALREADY)))), flush=True)
     if len(labels) != 1:
         raise Stop("gift_diagnostic_missing_heading" if not labels else "gift_diagnostic_ambiguous_heading")
@@ -595,11 +604,11 @@ def gift_control_diagnostic(page, restrictions, offline=False):
         text = candidate.inner_text(timeout=2000)
         facts = {
             "card_depth": depth,
-            "card_daily_labels": len(visible(candidate.get_by_text("DAILY GIFT", exact=True))),
+            "card_daily_labels": len(visible(candidate.get_by_text(DAILY_TEXT))),
             "card_limit_count": limit_count,
             "card_paid_marker": bool(PRICE.search(text)),
             "card_known_reward_count": len(REWARD.findall(text)),
-            "card_claim_labels": len(visible(candidate.get_by_text("CLAIM GIFT", exact=True))),
+            "card_claim_labels": len(visible(candidate.get_by_text(CLAIM_TEXT))),
             "card_already_markers": len(visible(candidate.get_by_text(ALREADY))),
         }
         for key, value in facts.items():
@@ -608,8 +617,6 @@ def gift_control_diagnostic(page, restrictions, offline=False):
             raise Stop("gift_diagnostic_ambiguous_card")
         if facts["card_paid_marker"]:
             raise Stop("gift_diagnostic_paid_marker")
-        if facts["card_known_reward_count"] != 1:
-            raise Stop("gift_diagnostic_reward_unrecognized")
         break
     if not found_limit:
         raise Stop("gift_diagnostic_daily_limit_missing")
@@ -622,7 +629,7 @@ def gift_control_diagnostic(page, restrictions, offline=False):
     print("Gift control stage: strict gift card verified", flush=True)
     card = gift_action_scope(page, card)
     print("Gift control stage: action scope verified", flush=True)
-    buttons = visible(card.get_by_text("CLAIM GIFT", exact=True))
+    buttons = visible(card.get_by_text(CLAIM_TEXT))
     facts = {"already_claimed_marker": bool(visible(card.get_by_text(ALREADY))),
              "claim_label_count": len(buttons),
              "button_enabled": False, "button_aria_disabled": False,
@@ -654,7 +661,7 @@ def gift_control_diagnostic(page, restrictions, offline=False):
                 uid_too_short: Boolean(uid.validity && uid.validity.tooShort)
             };
         }""", field.element_handle(timeout=2000)))
-        facts["button_enabled"] = label.is_enabled() and not facts["button_aria_disabled"]
+        facts["button_enabled"] = gift_label_enabled(label)
     check(page, restrictions, offline)
     for name, value in facts.items():
         print("Gift control diagnostic: " + name + "=" + str(value), flush=True)
@@ -783,17 +790,16 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
         facts = account_identity_facts(page, player_id)
         for key, value in facts.items():
             print("Account identity check: " + key + "=" + str(value), flush=True)
-        require_account_identity(page, player_id)
     if not offline:
-        print("Stage: account confirmation verified", flush=True)
+        print("Stage: account profile detected", flush=True)
         wait_for_gift_after_profile(page, restrictions)
     card, reward = daily_card(page)
     card = gift_action_scope(page, card)
     if visible(card.get_by_text(ALREADY)):
         return "already", ""
-    button = exactly(card.get_by_text("CLAIM GIFT", exact=True))
-    if not button.is_enabled():
-        raise Stop("unconfirmed")
+    button = exactly(card.get_by_text(CLAIM_TEXT))
+    if not gift_label_enabled(button):
+        raise Stop("gift_action_disabled")
     check(page, restrictions, offline)
     if confirmation_mode == "blur":
         require_account_identity(page, player_id)
@@ -840,7 +846,7 @@ def live(probe=False, account_only=False, input_mode="fill", confirmation_mode="
             check(page, restrictions)
             confirmed_age = confirm_adult_prompt(page, restrictions,
                 authorized=not probe and os.environ.get("CODM_ADULT_CONFIRMED") == "true")
-            page.get_by_text("DAILY GIFT",exact=True).first.wait_for(state="visible",timeout=12000)
+            page.get_by_text(DAILY_TEXT).first.wait_for(state="visible",timeout=12000)
             check(page, restrictions)
             print("Stage: public store loaded", flush=True)
             if age_prompt_present(page):
@@ -1132,7 +1138,6 @@ def self_test():
             for altered, expected in (
                 (template.replace("DAILY GIFT", "DAILY REWARD"), "gift_diagnostic_missing_heading"),
                 (template.replace("Limit: 1 /day", "Limit: 2 /day"), "gift_diagnostic_daily_limit_missing"),
-                (template.replace("2× Legendary Secret Cache", "Mystery Reward"), "gift_diagnostic_reward_unrecognized"),
                 (template.replace("2× Legendary Secret Cache", "2× Legendary Secret Cache £0.99"), "gift_diagnostic_paid_marker"),
             ):
                 page.set_content(altered)
@@ -1151,7 +1156,7 @@ def self_test():
             assert page.evaluate("Number(window.claims || 0)") == claims_before
             assert not page.locator("#result").inner_text()
             for unsafe in (
-                split_card.replace('</p></div>\n        <button', '</p></div><p>Separate product</p>\n        <button', 1),
+                split_card.replace('</p></div>\n        <button', '</p></div><h2>SEASONAL GIFT</h2>\n        <button', 1),
                 split_card.replace('</p></div>\n        <button', '</p></div><p>£0.99</p>\n        <button', 1),
                 split_card.replace('</p></div>\n        <button', '</p></div><button>Other action</button>\n        <button', 1),
             ):
@@ -1163,6 +1168,20 @@ def self_test():
                 except Stop as e:
                     assert str(e) in ("gift_action_scope_unsafe", "gift_action_scope_ambiguous")
                 assert page.evaluate("Number(window.claims || 0)") == claims_before
+            # Arbitrary daily reward names and ordinary informational text are OK.
+            custom_card = split_card.replace("2× Legendary Secret Cache", "Mystery Reward").replace("DAILY GIFT", "Daily Gift").replace("CLAIM GIFT", "Claim Gift")
+            custom_card = custom_card.replace('</p></div>\n        <button', '</p></div><p>Daily reward information</p>\n        <button', 1)
+            page.set_content(custom_card)
+            assert daily_card(page)[1] == "Daily Gift"
+            assert gift_control_diagnostic(page, [], True)["button_enabled"]
+            assert page.evaluate("Number(window.claims || 0)") == claims_before
+            custom_card = custom_card.replace('<button onclick="window.claims=', '<div style="cursor:pointer" onclick="window.claims=', 1).replace('">Claim Gift</button>', '"><span>Claim Gift</span></div>', 1)
+            page.set_content(custom_card)
+            assert gift_control_diagnostic(page, [], True)["button_enabled"]
+            assert page.evaluate("Number(window.claims || 0)") == claims_before
+            page.set_content(custom_card.replace('style="cursor:pointer"', 'style="cursor:pointer" aria-disabled="true"', 1))
+            assert not gift_control_diagnostic(page, [], True)["button_enabled"]
+            assert page.evaluate("Number(window.claims || 0)") == claims_before
             # Inspect unexpected sibling text and custom label without clicking.
             observation_layout = split_card.replace('</p></div>\n        <button', '</p></div><p>FREE</p><p>PRIVATE_UNKNOWN_TEXT</p>\n        <button', 1)
             page.set_content(observation_layout)
