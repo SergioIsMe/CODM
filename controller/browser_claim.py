@@ -125,8 +125,19 @@ def confirm_adult_prompt(page, restrictions, authorized=False, offline=False):
         yes = visible(scope.get_by_role("button", name=AGE_YES))
         no = visible(scope.get_by_role("button", name=AGE_NO))
         controls = visible(scope.get_by_role("button"))
-        if len(yes) == 1 and len(no) == 1 and len(controls) == 2:
-            if not yes[0].is_enabled() or not no[0].is_enabled():
+        # Observed in live public runs 44–46: the store uses a single
+        # affirmative button, not a Yes/No pair. Match the entire known prompt.
+        single_affirmative = (
+            len(yes) == 1 and len(no) == 0 and len(controls) == 1
+            and " ".join(scope.inner_text(timeout=2000).split()).casefold()
+                == "are you over 18 years old? we take privacy seriously and need this information to comply with local regulations. yes, i am."
+            and " ".join(yes[0].inner_text(timeout=2000).split()).casefold() == "yes, i am."
+            and not visible(scope.locator("input, select, textarea"))
+            and not visible(scope.get_by_role("link"))
+        )
+        paired_affirmative = len(yes) == 1 and len(no) == 1 and len(controls) == 2
+        if paired_affirmative or single_affirmative:
+            if not yes[0].is_enabled() or (paired_affirmative and not no[0].is_enabled()):
                 raise Stop("age_prompt_unrecognized")
             check(page, restrictions, offline)
             yes[0].click(timeout=4000)
@@ -896,6 +907,33 @@ def self_test():
             assert page.locator("#result").count() == 1
             assert not page.locator("#result").inner_text(timeout=2000)
             assert page.evaluate("Number(window.claims || 0)") == claims_before
+            # Reproduce the exact one-button prompt seen in the real store.
+            real_gate = '<section role="dialog"><h2>ARE YOU OVER 18 YEARS OLD?</h2><p>We take privacy seriously and need this information to comply with local regulations.</p><button onclick="this.parentElement.remove()">YES, I AM.</button></section>'
+            page.set_content(real_gate + template)
+            claims_before = page.evaluate("Number(window.claims || 0)")
+            try:
+                confirm_adult_prompt(page, [], authorized=False, offline=True)
+                raise AssertionError("Real age prompt accepted without attestation")
+            except Stop as e:
+                assert str(e) == "age_confirmation_required"
+            assert age_prompt_present(page)
+            assert confirm_adult_prompt(page, [], authorized=True, offline=True)
+            assert not age_prompt_present(page)
+            assert page.evaluate("Number(window.claims || 0)") == claims_before
+            assert not page.locator("#result").inner_text(timeout=2000)
+            for altered_gate in (
+                real_gate.replace("YES, I AM.", "CONTINUE"),
+                real_gate.replace("We take privacy seriously", "Buy a product"),
+                real_gate.replace("</section>", "<input type='date'></section>"),
+            ):
+                page.set_content(altered_gate + template)
+                try:
+                    confirm_adult_prompt(page, [], authorized=True, offline=True)
+                    raise AssertionError("Altered age prompt accepted")
+                except Stop as e:
+                    assert str(e) == "age_prompt_unrecognized"
+                assert age_prompt_present(page)
+                assert page.evaluate("Number(window.claims || 0)") == claims_before
             page.set_content(template)
             assert not confirm_adult_prompt(page, [], authorized=True, offline=True)
             print("Offline guarded browser adapter tests passed. No store requests.")
