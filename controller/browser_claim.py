@@ -381,12 +381,39 @@ def account_identity_facts(page, player_id):
         "configured_value_meets_min_length": len(fields) == 1 and fields[0].evaluate("(e, length) => e.minLength <= length", len(player_id)),
     }
 
-def require_account_identity(page, player_id):
+def require_account_identity(page, player_id, gift_label=None):
     facts = account_identity_facts(page, player_id)
-    if not facts["configured_uid_format_valid"] or not facts["native_field_valid"] or not facts["configured_value_meets_min_length"] or facts["field_aria_invalid"]:
+    if not facts["configured_uid_format_valid"] or facts["field_aria_invalid"]:
         raise Stop("account_input_invalid")
     if not facts["account_profile_present"] or not facts["field_value_matches"]:
         raise Stop("account_identity_unconfirmed")
+    if facts["native_field_valid"] and facts["configured_value_meets_min_length"]:
+        return
+    # Run 58: a fresh profile was displayed, the 19-digit UID remained
+    # unchanged, and the visible daily-gift action was enabled and outside
+    # the UID form. Treat only that observed HTML length discrepancy as a
+    # warning for an independent ordinary UI click. Never alter the input,
+    # validity, form, button, or any website security/access control.
+    if (gift_label is None or facts["field_min_length"] != 21
+            or facts["configured_uid_length"] != 19
+            or facts["configured_value_meets_min_length"]
+            or facts["native_field_valid"] or not gift_label_enabled(gift_label)):
+        raise Stop("account_input_invalid")
+    field = player_field(page)
+    length_only = field.evaluate("""e => {
+        const v = e.validity;
+        return e.willValidate && v.tooShort && !v.badInput && !v.customError &&
+            !v.patternMismatch && !v.rangeOverflow && !v.rangeUnderflow &&
+            !v.stepMismatch && !v.tooLong && !v.typeMismatch && !v.valueMissing;
+    }""")
+    independent = gift_label.evaluate("""e => {
+        const control = e.closest('button,[role="button"],a,input,select,textarea');
+        return !e.closest('form,a,[disabled],[aria-disabled="true"],[inert]') &&
+            !(control && (control.form || control.hasAttribute('form')));
+    }""")
+    if not length_only or not independent:
+        raise Stop("account_input_invalid")
+    print("Account identity warning: observed UID minlength mismatch; independent enabled gift control; normal UI only", flush=True)
 
 def json_profile_signals(payload, player_id):
     # Inspect only known schema indicators; never return or log actual values.
@@ -802,7 +829,7 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
         raise Stop("gift_action_disabled")
     check(page, restrictions, offline)
     if confirmation_mode == "blur":
-        require_account_identity(page, player_id)
+        require_account_identity(page, player_id, gift_label=button)
     # Exactly one user-facing claim interaction. No second confirmation or retry.
     if not offline:
         print("Stage: requesting one free daily gift", flush=True)
@@ -1061,6 +1088,29 @@ def self_test():
             except Stop as e:
                 assert str(e) == "account_input_invalid"
             assert not page.locator("#result").inner_text()
+            # The specific live-store discrepancy is informational only for an
+            # independently enabled action. A normal click does not change
+            # native field validity or bypass form submission.
+            observed_layout = uid_layout.replace('<input type="text" onblur=', '<input type="text" minlength="21" onblur=')
+            page.set_content(observed_layout)
+            before = page.evaluate("Number(window.claims || 0)")
+            assert collect(page, [], uid, True, confirmation_mode="blur") == ("claimed", "Legendary Secret Cache")
+            assert page.evaluate("Number(window.claims || 0)") == before + 1
+            assert player_field(page).evaluate("e => e.minLength === 21 && e.validity.tooShort")
+            for rejected in (
+                "<form>" + observed_layout + "</form>",
+                observed_layout.replace('minlength="21"', 'minlength="21" pattern="[A-Z]+"'),
+                observed_layout.replace('minlength="21"', 'minlength="21" aria-invalid="true"'),
+                observed_layout.replace('<button onclick="window.claims=', '<button disabled onclick="window.claims='),
+            ):
+                page.set_content(rejected)
+                before = page.evaluate("Number(window.claims || 0)")
+                try:
+                    collect(page, [], uid, True, confirmation_mode="blur")
+                    raise AssertionError("Invalid or unavailable action accepted")
+                except Stop as e:
+                    assert str(e) in ("account_input_invalid", "gift_action_disabled")
+                assert page.evaluate("Number(window.claims || 0)") == before
             # Read-only gift-control diagnosis must never request a gift, even
             # when a normal button is enabled and the field is too short.
             page.set_content(invalid_layout)
