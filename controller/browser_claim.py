@@ -171,6 +171,40 @@ def daily_card(page):
             return card, tiers[0].title() + " Secret Cache"
     raise Stop("unconfirmed")
 
+def gift_action_scope(page, core):
+    """Find the smallest safe wrapper containing the verified card and its action."""
+    candidate = core
+    core_text = " ".join(core.inner_text(timeout=2000).split())
+    for depth in range(7):
+        if candidate.evaluate("e => ['BODY','HTML','MAIN'].includes(e.tagName)"):
+            break
+        text = " ".join(candidate.inner_text(timeout=2000).split())
+        claims = visible(candidate.get_by_text("CLAIM GIFT", exact=True))
+        already = visible(candidate.get_by_text(ALREADY))
+        safe = (len(visible(candidate.get_by_text("DAILY GIFT", exact=True))) == 1
+                and len(visible(candidate.get_by_text(LIMIT))) == 1
+                and len(REWARD.findall(text)) == 1 and not PRICE.search(text))
+        # At expanded levels, the only new visible text may be the action
+        # label itself. Never include a separate product or unrelated control.
+        outside = text.replace(core_text, "", 1).strip() if core_text in text else None
+        action_only = depth == 0 or (outside is not None and (
+            not outside or outside == "CLAIM GIFT" or bool(ALREADY.fullmatch(outside))))
+        controls = visible(candidate.locator('button, [role="button"], a, input, select, textarea'))
+        print("Gift scope diagnostic: depth=" + str(depth)
+              + " safe_card=" + str(safe) + " action_only=" + str(action_only)
+              + " claim_labels=" + str(len(claims)) + " already_markers=" + str(len(already))
+              + " controls=" + str(len(controls)), flush=True)
+        if not safe or not action_only:
+            raise Stop("gift_action_scope_unsafe")
+        if len(claims) + len(already) > 1:
+            raise Stop("gift_action_scope_ambiguous")
+        if len(claims) + len(already) == 1:
+            if depth > 0 and len(controls) > 1:
+                raise Stop("gift_action_scope_ambiguous")
+            return candidate
+        candidate = candidate.locator("..")
+    raise Stop("gift_action_scope_missing")
+
 def editable_inputs(scope):
     return [f for f in visible(scope.locator(ACCOUNT_INPUT)) if f.is_editable()]
 
@@ -527,6 +561,8 @@ def gift_control_diagnostic(page, restrictions, offline=False):
             raise
         raise Stop("gift_diagnostic_strict_card_unconfirmed") from None
     print("Gift control stage: strict gift card verified", flush=True)
+    card = gift_action_scope(page, card)
+    print("Gift control stage: action scope verified", flush=True)
     buttons = visible(card.get_by_text("CLAIM GIFT", exact=True))
     facts = {"already_claimed_marker": bool(visible(card.get_by_text(ALREADY))),
              "claim_label_count": len(buttons),
@@ -693,6 +729,7 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
         print("Stage: account confirmation verified", flush=True)
         wait_for_gift_after_profile(page, restrictions)
     card, reward = daily_card(page)
+    card = gift_action_scope(page, card)
     if visible(card.get_by_text(ALREADY)):
         return "already", ""
     button = exactly(card.get_by_text("CLAIM GIFT", exact=True))
@@ -1046,6 +1083,26 @@ def self_test():
                     raise AssertionError("Unverified gift card accepted")
                 except Stop as e:
                     assert str(e) == expected
+                assert page.evaluate("Number(window.claims || 0)") == claims_before
+            # Real post-login layout: gift details and action are sibling blocks.
+            split_card = template.replace('<section><h2>DAILY GIFT', '<section><div><h2>DAILY GIFT').replace('Limit: 1 /day</p>', 'Limit: 1 /day</p></div>')
+            page.set_content(split_card)
+            claims_before = page.evaluate("Number(window.claims || 0)")
+            assert gift_control_diagnostic(page, [], True)["claim_label_count"] == 1
+            assert page.evaluate("Number(window.claims || 0)") == claims_before
+            assert not page.locator("#result").inner_text()
+            for unsafe in (
+                split_card.replace('</p></div>\n        <button', '</p></div><p>Separate product</p>\n        <button', 1),
+                split_card.replace('</p></div>\n        <button', '</p></div><p>£0.99</p>\n        <button', 1),
+                split_card.replace('</p></div>\n        <button', '</p></div><button>Other action</button>\n        <button', 1),
+            ):
+                page.set_content(unsafe)
+                core, _ = daily_card(page)
+                try:
+                    gift_action_scope(page, core)
+                    raise AssertionError("Unrelated product/control accepted")
+                except Stop as e:
+                    assert str(e) in ("gift_action_scope_unsafe", "gift_action_scope_ambiguous")
                 assert page.evaluate("Number(window.claims || 0)") == claims_before
             # A delayed storefront render is observed, not triggered by a claim.
             page.set_content(template.replace("<h2>DAILY GIFT</h2>", '<h2 id="delayed-gift" hidden>DAILY GIFT</h2>') + '<script>setTimeout(()=>document.querySelector("#delayed-gift").hidden=false,400)</script>')
