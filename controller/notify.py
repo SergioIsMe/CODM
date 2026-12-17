@@ -89,7 +89,8 @@ def report(env, stickers):
     elif env.get("REWARD_STATUS") == "claimed":
         text += "✅ Получение награды подтверждено магазином\n\n"
         reward = env.get("REWARD_NAME", "")
-        tier = next((k for k in TIERS if reward == k + " Secret Cache"), None)
+        base_reward = re.sub(r"^\d{1,3}\s*[x×]\s*", "", reward, flags=re.I)
+        tier = next((k for k in TIERS if base_reward == k + " Secret Cache"), None)
         icon = TIERS[tier][0] if tier else "🎁"
         text = add_icon(text, entities, icon, ids.get(tier))
         # The browser reports the item read from the daily gift confirmation.
