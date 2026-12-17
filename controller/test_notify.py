@@ -23,6 +23,10 @@ class Reports(unittest.TestCase):
         pos = entities[0]["offset"]*2
         self.assertEqual(raw[pos:pos+entities[0]["length"]*2].decode("utf-16-le"),"🟠")
         self.assertEqual(utf16len("✅🟠"),3)
+    def test_quantity_reward(self):
+        text, entities = report({"TEST_RESULT":"success","CLAIM_RESULT":"success","REWARD_STATUS":"claimed","REWARD_NAME":"2× Epic Secret Cache"},PACK)
+        self.assertIn("2× Epic Secret Cache",text)
+        self.assertEqual(entities[0]["custom_emoji_id"],"111")
     def test_unknown_reward(self):
         text, entities = report({"TEST_RESULT":"success","CLAIM_RESULT":"success","REWARD_STATUS":"claimed","REWARD_NAME":"Daily Gift"},PACK)
         self.assertIn("название не определено",text)
