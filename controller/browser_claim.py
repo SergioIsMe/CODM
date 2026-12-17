@@ -201,7 +201,7 @@ def daily_claimed_state(page, expected_reward=None):
                 return False
             tiers = {x.title() + " Secret Cache" for x in REWARD.findall(text)}
             if len(tiers) > 1 or (expected_reward and expected_reward != "Daily Gift"
-                    and expected_reward.endswith(" Secret Cache") and tiers and tiers != {expected_reward}):
+                    and expected_reward.endswith(" Secret Cache") and tiers and tiers != {re.sub(r"^\d+×\s*", "", expected_reward)}):
                 return False
             return True
     return False
@@ -266,6 +266,71 @@ def new_claimed_visible(before, after, modal_open):
     # Require an increase in both visible labels and non-seasonal candidates.
     return (not modal_open and after["total"] > before["total"]
             and after["eligible"] > before["eligible"])
+
+def gift_overlay_anchor(card):
+    # Keep document coordinates of the selected gift in case its DOM is replaced.
+    return card.evaluate("""e => {
+        const r=e.getBoundingClientRect();
+        return {x:r.x+scrollX,y:r.y+scrollY,w:r.width,h:r.height};
+    }""")
+
+def inspect_claim_overlay(page, card, anchor):
+    """Read visible overlay text and computed styling, without changing the page."""
+    return page.evaluate("""({card, anchor}) => {
+        const status=/^(?:[✓✔✅]\\s*)?CLAIMED(?:\\s*[✓✔✅])?$/i;
+        const normalize=s=>(s||'').replace(/\\s+/g,' ').trim().replace(/^["']|["']$/g,'');
+        const visible=e=>{
+            const r=e.getBoundingClientRect(), c=getComputedStyle(e);
+            return r.width>0 && r.height>0 && c.display!=='none' &&
+                c.visibility==='visible' && Number(c.opacity)>0;
+        };
+        const green=value=>{
+            const p=(value||'').match(/[\\d.]+/g)?.map(Number)||[];
+            return p.length>=3 && (p.length<4 || p[3]>0.04) &&
+                p[1]>p[0]*1.18 && p[1]>p[2]*1.12 && p[1]>20;
+        };
+        const within=e=>{
+            if(card?.isConnected && card.contains(e)) return true;
+            if(!anchor || anchor.w<=0 || anchor.h<=0) return false;
+            const r=e.getBoundingClientRect(), x=r.x+scrollX+r.width/2, y=r.y+scrollY+r.height/2;
+            return x>=anchor.x && x<=anchor.x+anchor.w &&
+                y>=anchor.y && y<=anchor.y+anchor.h && r.width<=anchor.w*1.25 && r.height<=anchor.h*1.25;
+        };
+        const result={text:0,green_text:0,green_overlay:0,checkmark:0,verified:false};
+        for(const e of document.querySelectorAll('body *')) {
+            if(!visible(e) || !within(e)) continue;
+            const style=getComputedStyle(e);
+            const pseudo=[getComputedStyle(e,'::before'),getComputedStyle(e,'::after')];
+            const values=[normalize(e.innerText),normalize(e.getAttribute('aria-label')),
+                ...pseudo.map(p=>normalize(p.content))];
+            if(!values.some(v=>status.test(v))) continue;
+            // Do not accept a generic timer, color or checkmark without a claimed label.
+            if(e.closest('[role="dialog"],[aria-modal="true"]')) continue;
+            let excluded=false, hasGreen=false, hasOverlay=false, hasCheck=false;
+            for(let p=e,n=0;p&&n<7;p=p.parentElement,n++){
+                if(['BODY','HTML','MAIN'].includes(p.tagName)) break;
+                if(!within(p)) break;
+                const lines=(p.innerText||'').split(/\\n/).map(x=>x.trim());
+                if(lines.some(t=>/^(?:SEASONAL GIFT|EVENT GIFT|ONE[- ]TIME GIFT|SPECIAL GIFT|PROMOTIONAL GIFT)$/i.test(t)) ||
+                    /[£€$]\\s*\\d|\\bBUY NOW\\b/i.test(p.innerText||'')) {excluded=true;break;}
+                const c=getComputedStyle(p), r=p.getBoundingClientRect();
+                hasGreen ||= green(c.color) || green(c.backgroundColor);
+                hasOverlay ||= green(c.backgroundColor) && r.width>=anchor.w*0.45 &&
+                    r.height>=anchor.h*0.3;
+                hasCheck ||= /[✓✔✅]/.test(p.innerText||'') ||
+                    [...p.querySelectorAll('svg[aria-label],svg title,[aria-label]')].some(v=>
+                        /^(?:check|checkmark|claimed|success)$/i.test(v.getAttribute('aria-label')||v.textContent||''));
+                if(p===card) break;
+            }
+            if(excluded) continue;
+            result.text++;
+            if(green(style.color) || pseudo.some(p=>green(p.color))) result.green_text++;
+            if(hasOverlay) result.green_overlay++;
+            if(hasCheck) result.checkmark++;
+            if(hasGreen || hasCheck) result.verified=true;
+        }
+        return result;
+    }""", {"card": card, "anchor": anchor})
 
 def wait_after_final_click(page, restrictions, offline=False):
     # Observe the page for five seconds before checking the claimed state.
@@ -408,6 +473,12 @@ def gift_confirmation(page, expected_reward):
             reward = next(iter(names), "Daily Gift")
             if expected_reward != "Daily Gift" and reward != expected_reward:
                 raise Stop("gift_confirmation_reward_mismatch")
+            # Preserve the visible quantity in the confirmation before the
+            # overlay obscures the product. A missing quantity is not guessed.
+            if reward != "Daily Gift":
+                quantities = {int(q) for q in re.findall(r"\b(\d{1,3})\s*[x×]\s*(?:Epic|Legendary|Mythic) Secret Cache\b", text, flags=re.I)}
+                if len(quantities) == 1 and next(iter(quantities)) > 1:
+                    reward = str(next(iter(quantities))) + "× " + reward
             # For unfamiliar rewards, read only a short product description
             # immediately adjacent to the unique DAILY GIFT label.
             if reward == "Daily Gift":
@@ -1001,7 +1072,10 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
     if visible(page.get_by_text(CONFIRM_GIFT_TEXT)):
         raise Stop("gift_confirmation_preexisting")
     before_claimed = claimed_snapshot(page)
+    anchor = gift_overlay_anchor(original_card)
+    before_overlay = inspect_claim_overlay(page, original_card, anchor)
     report_claimed_snapshot("before_initial_click", before_claimed, False)
+    print("Gift overlay diagnostic: before=" + str(before_overlay), flush=True)
     button.click(timeout=5000)
     print("Gift stage: initial action clicked", flush=True)
     confirmed = False
@@ -1026,6 +1100,10 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
                 print("Gift stage: recognized daily gift confirmation", flush=True)
                 before_final = claimed_snapshot(page)
                 report_claimed_snapshot("before_final_click", before_final, True)
+                # The confirmation may scroll the original card. Keep document
+                # coordinates from before opening it, and preserve the baseline.
+                before_final_overlay = inspect_claim_overlay(page, original_card, anchor)
+                overlay_was_present = before_overlay["verified"] or before_final_overlay["verified"]
                 # An overlay may temporarily hide an existing claimed label.
                 # Use the larger baseline so that its reappearance is not success.
                 before_claimed = {k: max(before_claimed[k], before_final[k]) for k in before_claimed}
@@ -1047,6 +1125,12 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
             if observation != last_observation or attempt == 39:
                 report_claimed_snapshot("after_final_click", after_claimed, modal_open)
                 last_observation = observation
+            overlay = inspect_claim_overlay(page, original_card, anchor)
+            if attempt == 0 or attempt == 39 or overlay["verified"]:
+                print("Gift overlay diagnostic: after=" + str(overlay), flush=True)
+            if not modal_open and not overlay_was_present and overlay["verified"]:
+                print("Gift stage: new green CLAIMED overlay verified for selected gift", flush=True)
+                return "claimed", reward
             if claimed_after_action(page, original_card, reward):
                 print("Gift stage: CLAIMED status verified for selected gift", flush=True)
                 return "claimed", reward
@@ -1470,7 +1554,7 @@ def self_test():
             opening = template.replace("window.claims=(window.claims||0)+1;document.querySelector('#result').textContent='Gift successfully claimed'", "window.opens=(window.opens||0)+1;document.querySelector('#gift-modal').hidden=false") + modal
             page.set_content(opening)
             before = page.evaluate("Number(window.final_claims || 0)")
-            assert collect(page, [], "TESTPLAYER", True) == ("claimed", "Legendary Secret Cache")
+            assert collect(page, [], "TESTPLAYER", True) == ("claimed", "2× Legendary Secret Cache")
             assert page.evaluate("Number(window.final_claims || 0)") == before + 1
             for altered_modal in (
                 modal.replace("2× Legendary Secret Cache", "Mythic Secret Cache"),
@@ -1490,14 +1574,14 @@ def self_test():
             overlay_modal = modal.replace("document.querySelector('#result').textContent='Gift successfully claimed'", "document.querySelector('#result').parentElement.innerHTML='<h2>DAILY GIFT</h2><p>2× Legendary Secret Cache</p><div>CLAIMED</div><div>Claimed</div><p>Refreshes: 58m</p>'")
             page.set_content(opening.replace(modal, overlay_modal))
             before = page.evaluate("Number(window.final_claims || 0)")
-            assert collect(page, [], "TESTPLAYER", True) == ("claimed", "Legendary Secret Cache")
+            assert collect(page, [], "TESTPLAYER", True) == ("claimed", "2× Legendary Secret Cache")
             assert page.evaluate("Number(window.final_claims || 0)") == before + 1
             # The original gift wrapper can show only CLAIMED, with neither
             # DAILY GIFT nor the refresh timer left visible.
             simple_overlay = modal.replace("document.querySelector('#result').textContent='Gift successfully claimed'", "document.querySelector('#result').parentElement.innerHTML='<div>CLAIMED</div>'")
             page.set_content(opening.replace(modal, simple_overlay))
             before = page.evaluate("Number(window.final_claims || 0)")
-            assert collect(page, [], "TESTPLAYER", True) == ("claimed", "Legendary Secret Cache")
+            assert collect(page, [], "TESTPLAYER", True) == ("claimed", "2× Legendary Secret Cache")
             assert page.evaluate("Number(window.final_claims || 0)") == before + 1
             page.set_content(claimed_card)
             assert daily_claimed_state(page, "Legendary Secret Cache")
@@ -1513,7 +1597,7 @@ def self_test():
             prior_event = '<section><h2>EVENT GIFT</h2><div>CLAIMED</div></section>'
             page.set_content(opening.replace(modal, replace_card_modal) + prior_event)
             before = page.evaluate("Number(window.final_claims || 0)")
-            assert collect(page, [], "TESTPLAYER", True) == ("claimed", "Legendary Secret Cache")
+            assert collect(page, [], "TESTPLAYER", True) == ("claimed", "2× Legendary Secret Cache")
             assert page.evaluate("Number(window.final_claims || 0)") == before + 1
             page.set_content('<section><h2>SEASONAL GIFT</h2><div>CLAIMED</div></section>')
             baseline = claimed_snapshot(page)
@@ -1524,6 +1608,16 @@ def self_test():
             page.set_content('<section><h2>SEASONAL GIFT</h2><div>CLAIMED</div></section><section><div>CLAIMED</div></section>')
             assert new_claimed_visible(baseline, claimed_snapshot(page), False)
             assert not new_claimed_visible(baseline, claimed_snapshot(page), True)
+            # Reproduce a green overlay covering the underlying active-looking
+            # button: the storefront need not remove its old DOM immediately.
+            page.set_content('<section style="position:relative;width:220px;height:220px"><h2>DAILY GIFT</h2><button>CLAIM GIFT</button></section>')
+            fixture_card = page.locator("section").element_handle()
+            fixture_anchor = gift_overlay_anchor(fixture_card)
+            assert not inspect_claim_overlay(page, fixture_card, fixture_anchor)["verified"]
+            page.locator("section").evaluate("""e => e.insertAdjacentHTML('beforeend','<div style="position:absolute;inset:0;background:rgba(12,65,15,.65);color:rgb(100,230,80)"><span>✓</span><strong>CLAIMED</strong></div>')""")
+            assert inspect_claim_overlay(page, fixture_card, fixture_anchor)["verified"]
+            page.locator("strong").evaluate("e => e.textContent='Refreshes: 58m'")
+            assert not inspect_claim_overlay(page, fixture_card, fixture_anchor)["verified"]
             # A delayed storefront render is observed, not triggered by a claim.
             page.set_content(template.replace("<h2>DAILY GIFT</h2>", '<h2 id="delayed-gift" hidden>DAILY GIFT</h2>') + '<script>setTimeout(()=>document.querySelector("#delayed-gift").hidden=false,400)</script>')
             claims_before = page.evaluate("Number(window.claims || 0)")
