@@ -24,7 +24,7 @@ REWARD = re.compile(r"\b(?:\d+\s*[x×]\s*)?(Epic|Legendary|Mythic) Secret Cache\
 DAILY_TEXT = re.compile(r"^\s*DAILY\s+GIFT\s*$", re.I)
 CLAIM_TEXT = re.compile(r"^\s*CLAIM\s+GIFT\s*$", re.I)
 CONFIRM_GIFT_TEXT = re.compile(r"^You are about to claim your Gift[.!]?$", re.I)
-CLAIMED_TEXT = re.compile(r"^\s*CLAIMED\s*$", re.I)
+CLAIMED_TEXT = re.compile(r"^\s*(?:[✓✔✅]\s*)?CLAIMED(?:\s*[✓✔✅])?\s*$", re.I)
 REFRESH_TEXT = re.compile(r"^\s*Refreshes:\s*\d+\s*[dhms](?:\s*\d+\s*[dhms])*\s*$", re.I)
 LIMIT = re.compile(r"^Limit:\s*1\s*/\s*day$", re.I)
 PRICE = re.compile(r"[£€$]\s*\d|\b(?:buy now|checkout|payment method|cod points|CP)\b", re.I)
@@ -231,6 +231,41 @@ def claimed_after_action(page, original_card, reward):
             return True
     # If the entire wrapper was replaced, match the current daily card instead.
     return daily_claimed_state(page, reward)
+
+def claimed_snapshot(page):
+    """Read only visible status labels; never log page contents or account data."""
+    counts = {"total": 0, "eligible": 0, "other": 0}
+    for marker in visible(page.get_by_text(CLAIMED_TEXT)):
+        counts["total"] += 1
+        # Inspect the nearest identifiable gift group, not the whole page.
+        other = marker.evaluate("""e => {
+            const otherGift = /^(?:SEASONAL GIFT|EVENT GIFT|ONE[- ]TIME GIFT|SPECIAL GIFT|PROMOTIONAL GIFT)$/i;
+            const daily = /^DAILY GIFT$/i;
+            for (let root=e.parentElement, n=0; root && n<8; root=root.parentElement,n++) {
+                if (['BODY','HTML','MAIN'].includes(root.tagName)) break;
+                const lines=(root.innerText||'').split(/\\n/).map(x=>x.trim()).filter(Boolean);
+                const hasOther=lines.some(x=>otherGift.test(x));
+                const hasDaily=lines.some(x=>daily.test(x));
+                if (hasOther && !hasDaily) return true;
+                if (hasDaily) return false;
+            }
+            return false;
+        }""")
+        counts["other" if other else "eligible"] += 1
+    return counts
+
+def report_claimed_snapshot(stage, counts, modal_open):
+    print("Gift result diagnostic: " + stage
+          + " visible_claimed=" + str(counts["total"])
+          + " eligible_claimed=" + str(counts["eligible"])
+          + " other_gift_claimed=" + str(counts["other"])
+          + " confirmation_open=" + str(modal_open), flush=True)
+
+def new_claimed_visible(before, after, modal_open):
+    # A previously present CLAIMED cannot verify a new collection.
+    # Require an increase in both visible labels and non-seasonal candidates.
+    return (not modal_open and after["total"] > before["total"]
+            and after["eligible"] > before["eligible"])
 
 def wait_after_final_click(page, restrictions, offline=False):
     # Observe the page for five seconds before checking the claimed state.
@@ -965,6 +1000,8 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
         raise Stop("age_confirmation_required")
     if visible(page.get_by_text(CONFIRM_GIFT_TEXT)):
         raise Stop("gift_confirmation_preexisting")
+    before_claimed = claimed_snapshot(page)
+    report_claimed_snapshot("before_initial_click", before_claimed, False)
     button.click(timeout=5000)
     print("Gift stage: initial action clicked", flush=True)
     confirmed = False
@@ -987,6 +1024,11 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
                 if not gift_label_enabled(final_action):
                     raise Stop("gift_confirmation_action_unverified")
                 print("Gift stage: recognized daily gift confirmation", flush=True)
+                before_final = claimed_snapshot(page)
+                report_claimed_snapshot("before_final_click", before_final, True)
+                # An overlay may temporarily hide an existing claimed label.
+                # Use the larger baseline so that its reappearance is not success.
+                before_claimed = {k: max(before_claimed[k], before_final[k]) for k in before_claimed}
                 final_action.click(timeout=5000)
                 confirmed = True
                 print("Gift stage: confirmation clicked once", flush=True)
@@ -994,10 +1036,17 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
                 break
         page.wait_for_timeout(500)
     if confirmed:
-        for _ in range(40):
+        last_observation = None
+        for attempt in range(40):
             check(page, restrictions, offline)
             if age_prompt_present(page):
                 raise Stop("age_confirmation_required")
+            modal_open = bool(visible(page.get_by_text(CONFIRM_GIFT_TEXT)))
+            after_claimed = claimed_snapshot(page)
+            observation = (after_claimed["total"], after_claimed["eligible"], after_claimed["other"], modal_open)
+            if observation != last_observation or attempt == 39:
+                report_claimed_snapshot("after_final_click", after_claimed, modal_open)
+                last_observation = observation
             if claimed_after_action(page, original_card, reward):
                 print("Gift stage: CLAIMED status verified for selected gift", flush=True)
                 return "claimed", reward
@@ -1005,7 +1054,13 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
                 return "already", ""
             if visible(page.get_by_text(SUCCESS)):
                 return "claimed", reward
+            # The store may replace the entire card, so the old DOM handle and
+            # DAILY GIFT heading are not required for a newly visible status.
+            if new_claimed_visible(before_claimed, after_claimed, modal_open):
+                print("Gift stage: newly visible CLAIMED status verified after confirmation", flush=True)
+                return "claimed", reward
             page.wait_for_timeout(500)
+        report_claimed_snapshot("unverified_final_state", after_claimed, modal_open)
         raise Stop("gift_confirmation_result_unverified")
     raise Stop("gift_initial_result_unverified")
 
@@ -1451,6 +1506,24 @@ def self_test():
             assert not daily_claimed_state(page)
             page.set_content(claimed_card.replace('<p>Refreshes: 58m</p>', '<p>Refreshes: 58m</p><button>CLAIM GIFT</button>'))
             assert not daily_claimed_state(page)
+            # The whole daily gift card can be replaced, losing both its
+            # original DOM handle and DAILY GIFT label. Existing event status
+            # must not count; a new plain claimed label is sufficient.
+            replace_card_modal = modal.replace("document.querySelector('#result').textContent='Gift successfully claimed'", "document.querySelector('#result').parentElement.outerHTML='<section><div>✓ CLAIMED</div></section>'")
+            prior_event = '<section><h2>EVENT GIFT</h2><div>CLAIMED</div></section>'
+            page.set_content(opening.replace(modal, replace_card_modal) + prior_event)
+            before = page.evaluate("Number(window.final_claims || 0)")
+            assert collect(page, [], "TESTPLAYER", True) == ("claimed", "Legendary Secret Cache")
+            assert page.evaluate("Number(window.final_claims || 0)") == before + 1
+            page.set_content('<section><h2>SEASONAL GIFT</h2><div>CLAIMED</div></section>')
+            baseline = claimed_snapshot(page)
+            assert baseline == {"total": 1, "eligible": 0, "other": 1}
+            assert not new_claimed_visible(baseline, baseline, False)
+            page.set_content('<section><h2>SEASONAL GIFT</h2><div>CLAIMED</div></section><section><h2>EVENT GIFT</h2><div>CLAIMED</div></section>')
+            assert not new_claimed_visible(baseline, claimed_snapshot(page), False)
+            page.set_content('<section><h2>SEASONAL GIFT</h2><div>CLAIMED</div></section><section><div>CLAIMED</div></section>')
+            assert new_claimed_visible(baseline, claimed_snapshot(page), False)
+            assert not new_claimed_visible(baseline, claimed_snapshot(page), True)
             # A delayed storefront render is observed, not triggered by a claim.
             page.set_content(template.replace("<h2>DAILY GIFT</h2>", '<h2 id="delayed-gift" hidden>DAILY GIFT</h2>') + '<script>setTimeout(()=>document.querySelector("#delayed-gift").hidden=false,400)</script>')
             claims_before = page.evaluate("Number(window.claims || 0)")
