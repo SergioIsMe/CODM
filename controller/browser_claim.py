@@ -275,7 +275,7 @@ def gift_overlay_anchor(card):
     }""")
 
 def inspect_claim_overlay(page, card, anchor):
-    """Read visible overlay text and computed styling, without changing the page."""
+    """Read the claimed status independent of color, font, size or icon type."""
     return page.evaluate("""({card, anchor}) => {
         const status=/^(?:[✓✔✅]\\s*)?CLAIMED(?:\\s*[✓✔✅])?$/i;
         const normalize=s=>(s||'').replace(/\\s+/g,' ').trim().replace(/^["']|["']$/g,'');
@@ -284,50 +284,43 @@ def inspect_claim_overlay(page, card, anchor):
             return r.width>0 && r.height>0 && c.display!=='none' &&
                 c.visibility==='visible' && Number(c.opacity)>0;
         };
-        const green=value=>{
-            const p=(value||'').match(/[\\d.]+/g)?.map(Number)||[];
-            return p.length>=3 && (p.length<4 || p[3]>0.04) &&
-                p[1]>p[0]*1.18 && p[1]>p[2]*1.12 && p[1]>20;
-        };
         const within=e=>{
             if(card?.isConnected && card.contains(e)) return true;
             if(!anchor || anchor.w<=0 || anchor.h<=0) return false;
             const r=e.getBoundingClientRect(), x=r.x+scrollX+r.width/2, y=r.y+scrollY+r.height/2;
             return x>=anchor.x && x<=anchor.x+anchor.w &&
-                y>=anchor.y && y<=anchor.y+anchor.h && r.width<=anchor.w*1.25 && r.height<=anchor.h*1.25;
+                y>=anchor.y && y<=anchor.y+anchor.h;
         };
-        const result={text:0,green_text:0,green_overlay:0,checkmark:0,verified:false};
+        const result={text:0,checkmark:0,graphic_icon:0,verified:false};
         for(const e of document.querySelectorAll('body *')) {
             if(!visible(e) || !within(e)) continue;
-            const style=getComputedStyle(e);
             const pseudo=[getComputedStyle(e,'::before'),getComputedStyle(e,'::after')];
             const values=[normalize(e.innerText),normalize(e.getAttribute('aria-label')),
                 ...pseudo.map(p=>normalize(p.content))];
             if(!values.some(v=>status.test(v))) continue;
-            // Do not accept a generic timer, color or checkmark without a claimed label.
+            // A checkmark or timer without CLAIMED is not a success signal.
             if(e.closest('[role="dialog"],[aria-modal="true"]')) continue;
-            let excluded=false, hasGreen=false, hasOverlay=false, hasCheck=false;
+            let excluded=false, hasCheck=false, hasGraphic=false;
             for(let p=e,n=0;p&&n<7;p=p.parentElement,n++){
                 if(['BODY','HTML','MAIN'].includes(p.tagName)) break;
                 if(!within(p)) break;
                 const lines=(p.innerText||'').split(/\\n/).map(x=>x.trim());
                 if(lines.some(t=>/^(?:SEASONAL GIFT|EVENT GIFT|ONE[- ]TIME GIFT|SPECIAL GIFT|PROMOTIONAL GIFT)$/i.test(t)) ||
                     /[£€$]\\s*\\d|\\bBUY NOW\\b/i.test(p.innerText||'')) {excluded=true;break;}
-                const c=getComputedStyle(p), r=p.getBoundingClientRect();
-                hasGreen ||= green(c.color) || green(c.backgroundColor);
-                hasOverlay ||= green(c.backgroundColor) && r.width>=anchor.w*0.45 &&
-                    r.height>=anchor.h*0.3;
                 hasCheck ||= /[✓✔✅]/.test(p.innerText||'') ||
-                    [...p.querySelectorAll('svg[aria-label],svg title,[aria-label]')].some(v=>
-                        /^(?:check|checkmark|claimed|success)$/i.test(v.getAttribute('aria-label')||v.textContent||''));
+                    [...p.querySelectorAll('svg,svg title,[aria-label],img[alt]')].some(v=>
+                        /(?:^|[\\s_-])(?:check(?:mark)?|claimed|success|tick)(?:$|[\\s_-])/i.test(
+                            [v.getAttribute('aria-label'),v.getAttribute('alt'),v.getAttribute('class'),v.getAttribute('data-icon'),v.tagName.toLowerCase()==='title'?v.textContent:''].filter(Boolean).join(' ')));
+                // A drawn SVG path or image may be the tick. Record the presence
+                // as diagnostic evidence, without assuming its shape or requiring it.
+                hasGraphic ||= [...p.querySelectorAll('svg,img,canvas')].some(visible);
                 if(p===card) break;
             }
             if(excluded) continue;
             result.text++;
-            if(green(style.color) || pseudo.some(p=>green(p.color))) result.green_text++;
-            if(hasOverlay) result.green_overlay++;
             if(hasCheck) result.checkmark++;
-            if(hasGreen || hasCheck) result.verified=true;
+            if(hasGraphic) result.graphic_icon++;
+            result.verified=true;
         }
         return result;
     }""", {"card": card, "anchor": anchor})
@@ -1129,7 +1122,7 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
             if attempt == 0 or attempt == 39 or overlay["verified"]:
                 print("Gift overlay diagnostic: after=" + str(overlay), flush=True)
             if not modal_open and not overlay_was_present and overlay["verified"]:
-                print("Gift stage: new green CLAIMED overlay verified for selected gift", flush=True)
+                print("Gift stage: new CLAIMED overlay verified for selected gift", flush=True)
                 return "claimed", reward
             if claimed_after_action(page, original_card, reward):
                 print("Gift stage: CLAIMED status verified for selected gift", flush=True)
@@ -1608,13 +1601,18 @@ def self_test():
             page.set_content('<section><h2>SEASONAL GIFT</h2><div>CLAIMED</div></section><section><div>CLAIMED</div></section>')
             assert new_claimed_visible(baseline, claimed_snapshot(page), False)
             assert not new_claimed_visible(baseline, claimed_snapshot(page), True)
-            # Reproduce a green overlay covering the underlying active-looking
-            # button: the storefront need not remove its old DOM immediately.
+            # The overlay may have any colors, font or dimensions, and
+            # may show a drawn, text-based or absent checkmark.
             page.set_content('<section style="position:relative;width:220px;height:220px"><h2>DAILY GIFT</h2><button>CLAIM GIFT</button></section>')
             fixture_card = page.locator("section").element_handle()
             fixture_anchor = gift_overlay_anchor(fixture_card)
             assert not inspect_claim_overlay(page, fixture_card, fixture_anchor)["verified"]
             page.locator("section").evaluate("""e => e.insertAdjacentHTML('beforeend','<div style="position:absolute;inset:0;background:rgba(12,65,15,.65);color:rgb(100,230,80)"><span>✓</span><strong>CLAIMED</strong></div>')""")
+            assert inspect_claim_overlay(page, fixture_card, fixture_anchor)["verified"]
+            page.locator("strong").evaluate("e => {e.style.color='black';e.style.fontSize='8px';e.style.fontFamily='serif';e.parentElement.style.background='transparent';e.parentElement.querySelector('span').remove()}")
+            assert inspect_claim_overlay(page, fixture_card, fixture_anchor)["verified"]
+            page.locator("strong").evaluate("""e => e.insertAdjacentHTML('beforebegin','<svg width="24" height="24" viewBox="0 0 24 24"><path d="M3 12 L9 18 L21 5" fill="none" stroke="currentColor"/></svg>')""")
+            assert inspect_claim_overlay(page, fixture_card, fixture_anchor)["graphic_icon"] > 0
             assert inspect_claim_overlay(page, fixture_card, fixture_anchor)["verified"]
             page.locator("strong").evaluate("e => e.textContent='Refreshes: 58m'")
             assert not inspect_claim_overlay(page, fixture_card, fixture_anchor)["verified"]
