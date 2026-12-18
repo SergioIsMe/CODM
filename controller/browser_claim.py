@@ -943,6 +943,89 @@ def click_account_heading(page, restrictions, offline=False):
     heading.click(timeout=4000)
     check(page, restrictions, offline)
 
+def recheck_daily_gift(page, restrictions, player_id, reward, input_mode="fill", offline=False):
+    """After one submitted claim, revisit the normal storefront once, read only."""
+    print("Gift verification: reopening storefront once; no second gift request", flush=True)
+    check(page, restrictions, offline)
+    try:
+        response = page.goto(STORE, wait_until="domcontentloaded", timeout=30000)
+    except Error:
+        check(page, restrictions, offline)
+        print("Gift verification: storefront navigation failed", flush=True)
+        return False
+    if not response or response.status >= 400:
+        raise Stop("restricted" if response and response.status in (401, 403, 429)
+                   else "gift_confirmation_result_unverified")
+    check(page, restrictions, offline)
+    if not offline:
+        page.wait_for_timeout(1500)
+    check(page, restrictions, offline)
+    if age_prompt_present(page):
+        raise Stop("age_confirmation_required")
+    if not visible(page.get_by_text("United Kingdom", exact=True)):
+        print("Gift verification: region not confirmed after reopening", flush=True)
+        return False
+    # A public gift is not proof. Verify the same account again through
+    # the normal visible UID field, without any gift or purchase action.
+    try:
+        if not offline:
+            page.locator(KNOWN_PLAYER).wait_for(state="visible", timeout=12000)
+        check(page, restrictions, offline)
+        if age_prompt_present(page):
+            raise Stop("age_confirmation_required")
+        field = player_field(page)
+        value = field.input_value()
+        if value and value != player_id:
+            return False
+        if not value:
+            if profile_visible(page):
+                return False
+            enter_player_id(page, field, restrictions, player_id, input_mode, offline)
+            field.blur(timeout=4000)
+        for _ in range(4 if offline else 24):
+            check(page, restrictions, offline)
+            if age_prompt_present(page):
+                raise Stop("age_confirmation_required")
+            facts = account_identity_facts(page, player_id)
+            if (facts["account_profile_present"] and facts["field_value_matches"]
+                    and not facts["field_aria_invalid"]):
+                break
+            page.wait_for_timeout(100 if offline else 500)
+        else:
+            print("Gift verification: account not confirmed after reopening", flush=True)
+            return False
+        print("Gift verification: same account confirmed after reopening", flush=True)
+        for _ in range(4 if offline else 24):
+            check(page, restrictions, offline)
+            if age_prompt_present(page):
+                raise Stop("age_confirmation_required")
+            if daily_claimed_state(page, reward):
+                print("Gift verification: daily CLAIMED confirmed on refreshed storefront", flush=True)
+                return True
+            # The overlay may be visually above a still-rendered action label.
+            # Only inspect the verified daily card, never unrelated gift tiles.
+            try:
+                card, current_reward = daily_card(page)
+                expected = re.sub(r"^\\d+×\\s*", "", reward)
+                if current_reward == expected or current_reward == "Daily Gift" or expected == "Daily Gift":
+                    handle = card.element_handle(timeout=2000)
+                    evidence = inspect_claim_overlay(page, handle, None)
+                    if evidence["verified"] and not visible(page.get_by_text(CONFIRM_GIFT_TEXT)):
+                        print("Gift verification: daily overlay confirmed on refreshed storefront", flush=True)
+                        return True
+            except Stop as e:
+                if str(e) != "unconfirmed":
+                    raise
+            page.wait_for_timeout(100 if offline else 500)
+        report_claimed_snapshot("after_store_reopen", claimed_snapshot(page),
+                                bool(visible(page.get_by_text(CONFIRM_GIFT_TEXT))))
+        print("Gift verification: no daily CLAIMED status after reopening", flush=True)
+        return False
+    except Error:
+        check(page, restrictions, offline)
+        print("Gift verification: browser could not read refreshed status", flush=True)
+        return False
+
 def collect(page, restrictions, player_id, offline=False, account_only=False, input_mode="fill", confirmation_mode="enter"):
     if confirmation_mode not in ("enter", "click_heading", "blur") or (confirmation_mode == "click_heading" and not account_only) or (not offline and not account_only and confirmation_mode != "blur"):
         raise Stop("confirmation_mode_invalid")
@@ -1138,6 +1221,8 @@ def collect(page, restrictions, player_id, offline=False, account_only=False, in
                 return "claimed", reward
             page.wait_for_timeout(500)
         report_claimed_snapshot("unverified_final_state", after_claimed, modal_open)
+        if not offline and not modal_open and recheck_daily_gift(page, restrictions, player_id, reward, input_mode):
+            return "claimed", reward
         raise Stop("gift_confirmation_result_unverified")
     raise Stop("gift_initial_result_unverified")
 
@@ -1629,6 +1714,23 @@ def self_test():
                 raise AssertionError("Restricted response ignored during render wait")
             except Stop as e:
                 assert str(e) == "restricted"
+            # A client can close the modal without changing its gift tile until
+            # a fresh storefront navigation. Revalidate the same account and
+            # inspect the claimed daily card, without another gift click.
+            refreshed = uid_layout.replace(
+                '<button onclick="window.claims=(window.claims||0)+1;document.querySelector(\'#result\').textContent=\'Gift successfully claimed\'">CLAIM GIFT</button>',
+                '<div>CLAIMED</div><p>Refreshes: 58m</p>'
+            ) + '<p>United Kingdom</p>'
+            page.route(STORE, lambda route: route.fulfill(status=200, content_type="text/html", body=refreshed))
+            assert recheck_daily_gift(page, [], uid, "2× Legendary Secret Cache", offline=True)
+            assert not page.evaluate("Boolean(window.claims || window.wrong)")
+            page.unroute(STORE)
+            # Do not treat a claimed seasonal gift as proof of daily collection.
+            not_collected = uid_layout.replace('<h2>SEASONAL GIFT</h2><button onclick="window.wrong=true">CLAIM GIFT</button>', '<h2>SEASONAL GIFT</h2><div>CLAIMED</div>') + '<p>United Kingdom</p>'
+            page.route(STORE, lambda route: route.fulfill(status=200, content_type="text/html", body=not_collected))
+            assert not recheck_daily_gift(page, [], uid, "2× Legendary Secret Cache", offline=True)
+            assert not page.evaluate("Boolean(window.claims || window.wrong)")
+            page.unroute(STORE)
             print("Offline guarded browser adapter tests passed. No store requests.")
         finally:
             context.close()
